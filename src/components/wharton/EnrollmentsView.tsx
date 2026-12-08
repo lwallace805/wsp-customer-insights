@@ -1,4 +1,4 @@
-import type { WhartonPartnerResult } from '@/lib/whartonPartner';
+import type { WhartonPartnerResult, WhartonProgramRow } from '@/lib/whartonPartner';
 import { ProgramMixChart } from './Charts';
 import RunningTotalSection from './RunningTotalSection';
 import { SERIES_COLORS, longDate, programColors, shortDate } from './shared';
@@ -62,6 +62,11 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
   );
   const colorOf = (program: string) => colors[program] ?? SERIES_COLORS[0];
   const ranked = [...data.programs].sort((a, b) => b.enrolls - a.enrolls);
+  // Forecasts are all-or-none in the payload, so one check covers the table.
+  const forecastToDate = data.programs.every(p => p.forecast?.atSamePoint != null);
+  const hasForecast = !closed && data.programs.length > 0 && data.programs.every(p => p.forecast);
+  const sumOf = (pick: (p: WhartonProgramRow) => number) =>
+    data.programs.reduce((s, p) => s + pick(p), 0);
 
   // Cohort-comparison table derivations. The average is taken only over rows
   // whose same-day value exists, and its final is averaged over the SAME rows,
@@ -313,19 +318,44 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
                   it's the column that goes when there isn't room for four. */}
               <tr className="text-gray-500 text-[10px] sm:text-xs uppercase tracking-wider border-b border-white/10">
                 <th className="text-left font-medium pb-2">Program</th>
-                <th className="text-right font-medium pb-2 px-3 w-24">Enrollments</th>
-                <th className="text-right font-medium pb-2 w-16">Share</th>
-                <th className="w-1/3 pl-4 hidden sm:table-cell" />
+                <th className={`text-right font-medium pb-2 sm:w-24 ${hasForecast ? 'px-2 sm:px-3' : 'px-3 w-24'}`}>
+                  {hasForecast ? (
+                    <><span className="sm:hidden">Enrolled</span><span className="hidden sm:inline">Enrollments</span></>
+                  ) : 'Enrollments'}
+                </th>
+                {hasForecast && forecastToDate && (
+                  <th className="text-right font-medium pb-2 px-2 sm:px-3">Forecast to date</th>
+                )}
+                {hasForecast && (
+                  <th className="text-right font-medium pb-2 pl-2 sm:px-3">Forecast at close</th>
+                )}
+                <th className={`text-right font-medium pb-2 w-16 ${hasForecast ? 'hidden sm:table-cell' : ''}`}>Share</th>
+                <th className={`pl-4 hidden sm:table-cell ${hasForecast ? 'w-1/5' : 'w-1/3'}`} />
               </tr>
             </thead>
             <tbody>
               {ranked.map(p => (
                 <tr key={p.program} className="border-b border-white/5">
                   <td className="py-2.5 text-gray-200">{p.program}</td>
-                  <td className="py-2.5 px-3 text-right tabular-nums text-white font-medium">
+                  <td className={`py-2.5 text-right tabular-nums text-white font-medium ${hasForecast ? 'px-2 sm:px-3' : 'px-3'}`}>
                     {p.enrolls.toLocaleString()}
                   </td>
-                  <td className="py-2.5 text-right tabular-nums text-gray-400">
+                  {hasForecast && forecastToDate && p.forecast?.atSamePoint != null && (
+                    <td className="py-2.5 px-2 sm:px-3 text-right tabular-nums text-gray-300 whitespace-nowrap">
+                      {p.forecast.atSamePoint.toLocaleString()}
+                      {/* Own line on a phone, where four columns leave no room beside the number. */}
+                      <span className={`block sm:inline text-xs ${p.enrolls >= p.forecast.atSamePoint ? 'text-emerald-400' : 'text-amber-400'}`}>
+                        <span className="hidden sm:inline">{' · '}</span>
+                        {p.enrolls === p.forecast.atSamePoint ? 'on pace' : `${Math.abs(p.enrolls - p.forecast.atSamePoint).toLocaleString()} ${p.enrolls > p.forecast.atSamePoint ? 'ahead' : 'behind'}`}
+                      </span>
+                    </td>
+                  )}
+                  {hasForecast && p.forecast && (
+                    <td className="py-2.5 pl-2 sm:px-3 text-right tabular-nums text-gray-300">
+                      {p.forecast.final.toLocaleString()}
+                    </td>
+                  )}
+                  <td className={`py-2.5 text-right tabular-nums text-gray-400 ${hasForecast ? 'hidden sm:table-cell' : ''}`}>
                     {share(p.enrolls).toFixed(0)}%
                   </td>
                   <td className="py-2.5 pl-4 hidden sm:table-cell">
@@ -341,14 +371,31 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
               ))}
               <tr>
                 <td className="py-3 font-medium text-gray-200">Total</td>
-                <td className="py-3 px-3 text-right tabular-nums text-white font-semibold">
+                <td className={`py-3 text-right tabular-nums text-white font-semibold ${hasForecast ? 'px-2 sm:px-3' : 'px-3'}`}>
                   {keyedTotal.toLocaleString()}
                 </td>
-                <td className="py-3 text-right tabular-nums text-gray-400">100%</td>
+                {hasForecast && forecastToDate && (
+                  <td className="py-3 px-2 sm:px-3 text-right tabular-nums text-gray-200">
+                    {sumOf(p => p.forecast?.atSamePoint ?? 0).toLocaleString()}
+                  </td>
+                )}
+                {hasForecast && (
+                  <td className="py-3 pl-2 sm:px-3 text-right tabular-nums text-gray-200">
+                    {sumOf(p => p.forecast?.final ?? 0).toLocaleString()}
+                  </td>
+                )}
+                <td className={`py-3 text-right tabular-nums text-gray-400 ${hasForecast ? 'hidden sm:table-cell' : ''}`}>100%</td>
                 <td className="hidden sm:table-cell" />
               </tr>
             </tbody>
           </table>
+        )}
+        {hasForecast && data.prior && data.goal !== null && (
+          <p className="text-[11px] text-gray-500 mt-4 leading-relaxed">
+            {`Each program's forecast is its share of the ${data.goal.toLocaleString()} cohort goal, split by ${data.prior.cohort}'s program mix, and paced along ${data.prior.cohort}'s enrollment curve by days before close${
+              forecastToDate && data.prior.daysToClose !== null ? ` — "to date" is where that pace stood with ${data.prior.daysToClose} days to close, the same point as the enrollments beside it` : ''
+            }. Programs are paced on the cohort-wide curve, not their own, and figures are rounded to whole enrollments.`}
+          </p>
         )}
         {data.reconciled && unattributed !== 0 && data.programs.length > 0 && (
           <p className="text-[11px] text-gray-500 mt-4 leading-relaxed">
@@ -384,6 +431,7 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
             program: p.program,
             series: p.series,
             priorSeries: p.priorSeries,
+            forecast: p.forecast,
           }))}
           colors={colors}
           totalColor={SERIES_COLORS[0]}

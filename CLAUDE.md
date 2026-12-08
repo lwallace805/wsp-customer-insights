@@ -116,6 +116,18 @@ outside the internal Google gate, and it is deliberately narrow:
   are withheld — the Winter 2027 doc's "Fall 2026 Data" tab ends at 686 against
   Fall 2026's 953, a narrower enrollment basis that would have drawn every program
   ~28% under where it really closed.
+- **Per-program forecast** (Dec 8 2026 ask from the Wharton call): each program's
+  forecast is its share of the page's cohort goal — split by the PRIOR cohort's
+  program mix, pinned in `PRIOR_PROGRAM_FINALS` (Winter 2027 ← Fall 2026 tracker
+  incl. B2B: PE 234 / RE 288 / FP&A 263 / AVI 80 / RDI 86) — paced along the
+  prior cohort's cohort-level AN Summary curve. The program forecasts therefore
+  sum to the goal and to the cohort pace line. It is NOT the cohort doc's internal
+  "Forecast Enrollments" column. Programs use the cohort-wide curve because the
+  Fall 2026 Data tab's per-program curves are on a broken basis (PE 964). The
+  running total's program view draws the forecast in place of the withheld
+  same-program prior curve; the by-program table shows forecast to date and at
+  close. A new cohort needs its own `PRIOR_PROGRAM_FINALS` entry or no program
+  forecast is shown.
 - **Cross-cohort program history** (the Programs' Performance stack) is the one
   figure NOT from the cohort doc: `readProgramMixByCohort()` reads the tracker's
   "Program ROAS Analysis" tab, enrollment block only. Two traps live there — it
