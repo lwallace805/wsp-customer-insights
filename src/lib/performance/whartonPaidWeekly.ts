@@ -256,14 +256,17 @@ export function sumWeeks(
   return seen ? acc : null;
 }
 
-/** Platform × program cells whose all-weeks sum no longer reproduces the
- *  tab's own to-date block, described for a page note. Empty = reconciled. */
-export function reconcileWeekly(tab: WeeklyPaidTab): string[] {
+/** Platform × program cells whose sum over weeks 1..`through` no longer
+ *  reproduces the tab's own to-date block, described for a page note. Empty =
+ *  reconciled. An open cohort passes the last week begun: the to-date block
+ *  stops there, and a future week's "actual" cell isn't one (12/15/26: week 18's
+ *  Google enrollment actuals held 30.9 forecast enrollments, two months early). */
+export function reconcileWeekly(tab: WeeklyPaidTab, through = Infinity): string[] {
   const off: string[] = [];
   const close = (a: number, b: number) => Math.abs(a - b) <= Math.max(1, Math.abs(b) * 0.005);
   tab.top.forEach((rows, ch) => {
     rows.forEach((t, prog) => {
-      const sum = sumWeeks(tab, ch, [prog], Infinity) ?? ZERO;
+      const sum = sumWeeks(tab, ch, [prog], through) ?? ZERO;
       const checks: Array<[string, number, number | null]> = [
         ['spend', sum.spend, t.spend], ['leads', sum.leads, t.leads], ['enrollments', sum.enrolls, t.enrolls],
       ];

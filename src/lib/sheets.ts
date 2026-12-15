@@ -604,8 +604,18 @@ async function readPaidWoWFrom(
     const channels: PaidRow[] = [];
     const channelPrograms: Record<string, PaidRow[]> = {};
     if (banner >= 0) {
+      // A channel name can also appear as a stray label INSIDE another block: the
+      // CBS Winter 2027 tab reads "LinkedIn" twice, first over Meta's "CPL Goal"
+      // column. The real block is the one whose header row starts with "Program"
+      // there; taking the first match dropped LinkedIn and cut Meta short.
+      const channelCol = (ch: string) => {
+        const named = rows[banner]
+          .map((c, i) => (String(c ?? '').trim() === ch ? i : -1))
+          .filter(i => i >= 0);
+        return named.find(i => cell(banner + 1, i).toLowerCase() === 'program') ?? named[0] ?? -1;
+      };
       const spots = PAID_CHANNELS
-        .map(ch => ({ ch, col: rows[banner].findIndex(c => String(c ?? '').trim() === ch) }))
+        .map(ch => ({ ch, col: channelCol(ch) }))
         .filter(s => s.col >= 0)
         .sort((a, b) => a.col - b.col);
       spots.forEach((s, k) => {
