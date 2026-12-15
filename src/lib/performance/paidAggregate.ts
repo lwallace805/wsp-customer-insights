@@ -324,7 +324,7 @@ const shortDate = (iso: string) => {
 //     11/20/26 (day 37).
 /** Notes both bases share: programs a shown prior never ran, the
  *  program-attributed scope, any weekly reconciliation gap, ratio gating. */
-function programNotes(cur: WeeklyPaidTab, programs: string[], shown: LoadedPrior[]): string[] {
+function programNotes(cur: WeeklyPaidTab, programs: string[], shown: LoadedPrior[], begunWeek: number): string[] {
   const notes: string[] = [];
   for (const p of shown) {
     const absent = programs.filter(prog =>
@@ -349,10 +349,10 @@ function programNotes(cur: WeeklyPaidTab, programs: string[], shown: LoadedPrior
         `${money(tabPrograms)} across the program rows.`
       : '.'),
   );
-  const off = reconcileWeekly(cur);
+  const off = reconcileWeekly(cur, begunWeek);
   if (off.length > 0) {
     notes.push(
-      'Heads up: summed over every week, the weekly rows no longer reproduce the tab’s to-date ' +
+      'Heads up: summed over every week begun, the weekly rows no longer reproduce the tab’s to-date ' +
       `block for ${off.slice(0, 4).join('; ')}${off.length > 4 ? `; and ${off.length - 4} more` : ''}. ` +
       'The figures here follow the weekly rows.',
     );
@@ -537,6 +537,7 @@ async function getWhartonPaidAggregate(basis: PaidBasis): Promise<AggregateResul
     const { complete, inProgress } = weekStatus(cur.ranges, win.opens, nowET());
     // In a cohort's first days no week has closed: show week 1 to date, alone.
     const through = complete >= 1 ? complete : (inProgress?.week ?? 1);
+    const begunWeek = inProgress?.week ?? complete;
     const programs = cur.programs;
     const notes: string[] = [];
 
@@ -585,7 +586,7 @@ async function getWhartonPaidAggregate(basis: PaidBasis): Promise<AggregateResul
             priorLabels: daily.priorLabels,
             hasPriors: daily.hasPriors,
             programs: daily.blocks,
-            notes: [...daily.notes, ...programNotes(cur, programs, priors.filter(p => daily.priorLabels.includes(p.label)))],
+            notes: [...daily.notes, ...programNotes(cur, programs, priors.filter(p => daily.priorLabels.includes(p.label)), begunWeek)],
             docTitle,
             sheetId: docId,
             tab: `${win.termLabel} Data`,
@@ -630,7 +631,7 @@ async function getWhartonPaidAggregate(basis: PaidBasis): Promise<AggregateResul
         `${priorB!.label} is the immediately prior cohort, so “vs ${priorB!.label}” compares against it.`,
       );
     }
-    notes.push(...programNotes(cur, programs, weekPriors));
+    notes.push(...programNotes(cur, programs, weekPriors, begunWeek));
 
     return {
       ok: true,
@@ -685,11 +686,11 @@ async function getWhartonPaidAggregate(basis: PaidBasis): Promise<AggregateResul
 // read). They are NOT taken from "Channel Tables", whose prior columns are
 // whole-PPC only and IMPORTRANGE'd from a doc this service account can't read.
 //
-// Winter 2026 has no daily tab in this doc (there is a gap between the Fall
-// 2025 and Spring 2026 tabs), so the two alignable priors are Fall 2025 and
-// Spring 2026 — the immediately prior cohort plus the same season a year back.
-// Any cohort that can't be aligned is named in a page note rather than dropped
-// silently.
+// The priors are the immediately prior cohort plus the same season a year back
+// (Winter 2026 and Fall 2026 beside Winter 2027), picked from the calendar. One
+// whose tab in this doc is unreadable is read from its own cohort doc instead.
+// Any cohort that can't be read or aligned is named in a page note rather than
+// dropped silently.
 
 /** a ÷ b, guarding the zero and non-finite cases the sheet leaves as #DIV/0!. */
 function ratio(a: number | null, b: number | null): number | null {
@@ -792,6 +793,7 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
     const present = CHANNELS
       .map(name => ({ name, row: channels.find(c => c.label === name) }))
       .filter((x): x is { name: ChannelName; row: PaidRow } => x.row !== undefined);
+    const win = getActiveCohort('columbia');
 
     const docTitle = meta.data.properties?.title ?? 'CBS Cohort Performance Doc';
     const cohortLabel = cohortFromTitle(docTitle);
@@ -804,7 +806,7 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
     let priors: CohortSlice[] = [];
     let alignment: { days: number; anchorDate: string } | null = null;
     try {
-      const daily = await readCbsPaidDaily(docId, cohortLabel, auth);
+      const daily = win ? await readCbsPaidDaily(docId, cohortLabel, win, auth) : null;
       if (daily) {
         const off = reconcile(
           daily.current,
@@ -838,13 +840,23 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
       return priorValue(channel === 'Total' ? s.total : s.byChannel[channel], key);
     };
 
+    // A platform only a prior cohort ran still gets a row, so the prior columns
+    // add up to their own Total (Fall 2026's Open AI line: 1 enrollment).
+    const ranBefore = (name: ChannelName) => priors.some(p => {
+      const t = p.byChannel[name];
+      return !!t && ((t.spend ?? 0) > 0 || (t.leads ?? 0) > 0 || (t.enrolls ?? 0) > 0);
+    });
+    const shown = CHANNELS
+      .map(name => ({ name, row: present.find(p => p.name === name)?.row ?? null }))
+      .filter(x => x.row !== null || ranBefore(x.name));
+
     const metrics = {} as Record<MetricKey, MetricBlock | null>;
     for (const key of METRIC_KEYS) {
-      const rows: MetricRow[] = present.map(({ name, row }) => ({
+      const rows: MetricRow[] = shown.map(({ name, row }) => ({
         channel: name,
         priorA: priorFor(name, key, 0),
         priorB: priorFor(name, key, 1),
-        ...pairFor(row, key),
+        ...(row ? pairFor(row, key) : { actual: null, forecast: null }),
       }));
       if (totals) {
         rows.push({
@@ -871,18 +883,21 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
       'cumulative for the cohort to date, so “% of forecast” is like-for-like.',
       ...(priors.length > 0 && alignment
         ? [
-            'Prior-cohort columns are summed from this doc’s own daily per-cohort ' +
-            `tabs over each cohort’s FIRST ${alignment.days} days after enrollment ` +
+            'Prior-cohort columns are summed from the daily per-cohort tabs ' +
+            `over each cohort’s FIRST ${alignment.days} days after enrollment ` +
             `opened — the same age this cohort reached on ${alignment.anchorDate} — ` +
             'so no column has had more time to accumulate than another. Summing ' +
             'the current cohort that way reproduces the per-platform figures in ' +
             `“${tab}” exactly, which is re-checked on every read; the prior ` +
             'columns are that same calculation on the prior cohorts.',
+            ...priors.filter(p => p.ownDoc).map(p =>
+              `${p.label} is read from its own cohort doc: the “${p.tab}” tab in this doc ` +
+              'has no readable platform columns.'),
             'These are computed from the daily rows, not read from “Channel ' +
-            'Tables” — whose prior columns are whole-PPC only and imported from ' +
-            'another doc by hand. The Channels page shows those instead, so a ' +
-            'small difference there on older cohorts is expected; the ' +
-            'immediately prior cohort currently agrees on both surfaces.',
+            'Tables”, whose prior columns are hand-refreshed snapshots cut at days ' +
+            'before the deadline rather than days from open. The All paid, Non-paid ' +
+            'and All channels views use those, so their prior-cohort figures differ ' +
+            'from the ones here.',
           ]
         : []),
       ...priorNotes,
@@ -890,8 +905,7 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
       'writes a literal 0 into those cells for a platform with no leads or no ' +
       'enrollments yet, which would read as “$0 per enrollment” instead of ' +
       '“not yet measurable”.',
-      'A blank prior-cohort cell means the platform wasn’t running in that ' +
-      'cohort (Open AI is new this cohort), not zero.',
+      'A blank cell means the platform wasn’t running in that cohort, not zero.',
     ];
 
     // Reconciliation: the platform blocks must sum to the doc's own Total Paid
@@ -913,17 +927,17 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
       }
     }
 
-    const win = getActiveCohort('columbia');
-
     return {
       ok: true,
       data: {
         partner: 'cbs',
         cohortLabel,
-        // The tab has no "Week" cell; the cohort calendar's week for the active
-        // Columbia cohort is the same 1-based week its weekly rows run on
-        // (week 1 = the cohort's open week).
-        week: win ? getCohortWeek(win) : null,
+        // How current the figures are is the last keyed day, not the calendar's
+        // week — on a Tuesday that names a week with nothing keyed in it yet.
+        // The calendar week is only the fallback when the daily tab can't say.
+        week: alignment ? null : win ? getCohortWeek(win) : null,
+        throughDate: alignment?.anchorDate ?? null,
+        cohortDay: alignment?.days ?? null,
         priorLabels,
         hasPriors: priors.length > 0,
         programs: [{ name: 'AI', metrics }],

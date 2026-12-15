@@ -46,10 +46,22 @@
 //     (Fall 2026, Spring 2026 and Fall 2025 all run exactly 118 days). A cohort
 //     with fewer recorded days than the current one has elapsed is skipped
 //     rather than compared short.
+//
+// Which cohorts are the priors, and where they are read from:
+//   • The immediately prior cohort plus the same season a year earlier — the
+//     pair the Wharton side shows. Chosen from the cohort calendar, never by
+//     "the two newest tabs that parse": the Winter 2027 doc's "Fall 2026 Data"
+//     tab is a broken IMPORTRANGE (every platform header reads #REF!), so that
+//     rule silently compared against Spring 2026 and called it the prior cohort.
+//   • A prior whose tab in the current doc has no usable platform columns is
+//     read from that cohort's OWN registered doc instead, where the tab is the
+//     original. Verified 12/15/26: Fall 2026's daily rows over the whole cohort
+//     reproduce its Paid WoW block exactly ($255,306.06 / 2,191 leads / 109).
 
 import { google } from 'googleapis';
 import type { ChannelName } from './paidAggregateTypes';
-import { nowET } from '@/lib/cohortCalendar';
+import { COHORT_WINDOWS, getCohortBefore, nowET, type CohortWindow } from '@/lib/cohortCalendar';
+import { COHORT_SHEETS } from '@/lib/cohortSheets';
 
 /** Cumulative spend/leads/enrollments for one platform over an aligned window.
  *  `enrolls` is null when the tab has no enrollment column for that platform. */
@@ -63,6 +75,8 @@ export interface CohortSlice {
   /** Cohort label as the tab names it, e.g. "Spring 2026". */
   label: string;
   tab: string;
+  /** True when read from the cohort's own doc rather than the current one. */
+  ownDoc?: boolean;
   /** ISO date of the cohort's first (day-max) row. */
   opens: string;
   /** Rows counted, i.e. days elapsed. */
@@ -244,10 +258,51 @@ export function reconcile(
   return off;
 }
 
+/** The names a cohort's daily tab goes by. The docs use the marketing season
+ *  ("Spring 2026 Data") where the calendar's term reads "Summer 2026". */
+function tabLabels(w: CohortWindow): string[] {
+  const m = w.label.match(/^(\w+)\s+'(\d{2})$/);
+  return [...new Set([...(m ? [`${m[1]} 20${m[2]}`] : []), w.termLabel])];
+}
+
+/** The same marketing season one year before `w`. */
+function sameSeasonLastYear(w: CohortWindow): CohortWindow | null {
+  const m = w.label.match(/^(\w+)\s+'(\d{2})$/);
+  if (!m) return null;
+  const want = `${m[1]} '${String(Number(m[2]) - 1).padStart(2, '0')}`;
+  return COHORT_WINDOWS.find(x => x.family === w.family && x.label === want) ?? null;
+}
+
+/** A closed cohort's daily tab from its own registered doc. Null when the cohort
+ *  has no other doc, the doc can't be opened, or the tab doesn't parse. */
+async function readOwnDailyTab(
+  sheets: ReturnType<typeof google.sheets>, w: CohortWindow, currentDocId: string, names: string[],
+): Promise<ParsedTab | null> {
+  const own = COHORT_SHEETS[w.key]?.sheetId();
+  if (!own || own === currentDocId) return null;
+  for (const name of names) {
+    const tab = `${name} Data`;
+    try {
+      const res = await sheets.spreadsheets.values.get({
+        spreadsheetId: own,
+        range: `'${tab}'!A1:AZ${MAX_ROWS}`,
+        valueRenderOption: 'UNFORMATTED_VALUE',
+      });
+      const p = parseTab(tab, (res.data.values ?? []) as unknown[][]);
+      if (p) return p;
+    } catch {
+      // No such tab under this name, or no access — try the next name.
+    }
+  }
+  return null;
+}
+
 export async function readCbsPaidDaily(
   docId: string,
   /** Cohort label from the doc title, e.g. "Fall 2026" — picks the current tab. */
   cohortLabel: string,
+  /** The calendar window of the cohort the doc tracks — picks the priors. */
+  win: CohortWindow,
   auth: Parameters<typeof google.sheets>[0]['auth'],
 ): Promise<CbsPaidDaily | null> {
   const sheets = google.sheets({ version: 'v4', auth });
@@ -262,7 +317,7 @@ export async function readCbsPaidDaily(
 
   const res = await sheets.spreadsheets.values.batchGet({
     spreadsheetId: docId,
-    ranges: dataTabs.map(t => `'${t}'!A1:Z${MAX_ROWS}`),
+    ranges: dataTabs.map(t => `'${t}'!A1:AZ${MAX_ROWS}`),
     valueRenderOption: 'UNFORMATTED_VALUE',
   });
 
@@ -306,23 +361,29 @@ export async function readCbsPaidDaily(
   const current = slice(currentTab, elapsedDays);
   if (!current) return null;
 
+  // ── Priors: same season last year + immediately prior, oldest first ──
   const skipped: string[] = [];
-  const candidates = parsed
-    .filter(p => p !== currentTab)
-    .map(p => ({ p, s: slice(p, elapsedDays) }));
-  for (const c of candidates) {
-    if (!c.s) {
-      skipped.push(`${c.p.label} (its daily tab has fewer than ${elapsedDays} days recorded)`);
+  const priors: CohortSlice[] = [];
+  const priorWins = [sameSeasonLastYear(win), getCohortBefore(win)]
+    .filter((w): w is CohortWindow => w !== null)
+    .filter((w, i, all) => all.findIndex(x => x.key === w.key) === i)
+    .sort((a, b) => a.opens.localeCompare(b.opens));
+  for (const w of priorWins) {
+    const names = tabLabels(w);
+    let p = parsed.find(x => names.some(n => n.toLowerCase() === x.label.toLowerCase())) ?? null;
+    const ownDoc = p === null;
+    if (!p) p = await readOwnDailyTab(sheets, w, docId, names);
+    if (!p) {
+      skipped.push(`${names[0]} (no daily tab with readable platform columns, here or in its own cohort doc)`);
+      continue;
     }
+    const s = slice(p, elapsedDays);
+    if (!s) {
+      skipped.push(`${p.label} (its daily tab has fewer than ${elapsedDays} days recorded)`);
+      continue;
+    }
+    priors.push({ ...s, ownDoc });
   }
-  // Newest first by the cohort's own open date, then keep the two most recent —
-  // the same shape as the Wharton tab's two prior-cohort columns.
-  const priors = candidates
-    .map(c => c.s)
-    .filter((s): s is CohortSlice => s !== null)
-    .sort((a, b) => (b.opens > a.opens ? 1 : b.opens < a.opens ? -1 : 0))
-    .slice(0, 2)
-    .reverse(); // oldest → newest, matching the page's column order
 
   return { current, priors, anchorDay, elapsedDays, anchorDate: anchorDate ?? '', skipped };
 }
