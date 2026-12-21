@@ -8,7 +8,7 @@
 //   • the goal shown defaults to FLAT to the prior cohort's own final, read
 //     live from the pacing sheet, with an optional per-cohort round-number
 //     override, or per-program goals cleared to share (PARTNER_PROGRAM_GOALS:
-//     Winter 2027 = 924, Dec 21 2026) — NEVER the internal budget / plan trajectory (the
+//     Winter 2027 = 926, Dec 21 2026) — NEVER the internal budget / plan trajectory (the
 //     "Forecast Enrollments" column, whose endpoint is a bigger number).
 //     The only pace baseline is the prior cohort's own curve.
 //
@@ -42,6 +42,8 @@ import {
   type CohortProgramMix,
 } from '@/lib/sheets';
 import { COHORT_SHEETS, type CohortSheet } from '@/lib/cohortSheets';
+import { getHistory } from '@/lib/history/reader';
+import type { HistCohort, HistProgram } from '@/lib/history/types';
 import {
   getActiveCohort,
   getPreviousCohort,
@@ -272,16 +274,21 @@ const PARTNER_GOAL_OVERRIDES: Record<string, number> = {
  *  shown. When an entry exists the cohort goal is their SUM, each program's
  *  forecast lands on its own goal, and the flat-to-prior default is not used.
  *
- *  Winter 2027 (set Dec 21 2026, Luke; cleared to show Wharton): the cohort
- *  doc's "Overall Goals & Forecast Details" tab, "Goal Enrollments" column —
- *  total 924. The tab's footnote says they derive from "a goal of 1,053 and
- *  individual finance goals"; 1,053 is NOT shown, because these program goals
- *  don't add up to it. Pinned, not read live, so a doc edit can't silently
- *  change what the partner sees. Only the goals: the tab's forecast details,
- *  spend and lead plans stay internal, and pacing stays on the prior cohort's
- *  curve rather than the doc's "Forecast Enrollments" trajectory. */
+ *  Winter 2027 (Dec 21 2026, Luke; cleared to show Wharton): 926 — the cohort
+ *  doc's "Overall Goals - Data" tab, "Winter 2027 Goal" (B2) with its Past
+ *  Cohort Model "Goal Enrollments" split, the same goal set the internal pages
+ *  read (COHORT_SHEETS goalsTab) and the deadline table's daily plan totals.
+ *  NOT the 924 split on the renamed "Overall Goals & Forecast Details" tab, nor
+ *  the 1,053 its footnote mentions. Pinned, not read live, so a doc edit can't
+ *  silently change what the partner sees — re-pin if the doc's goal changes.
+ *  Only the goals: CVR, lead and spend plans stay internal, and pacing stays on
+ *  the prior cohort's curve rather than the doc's "Forecast Enrollments". */
 const PARTNER_PROGRAM_GOALS: Record<string, Record<string, number>> = {
-  'w-winter-27': { PE: 249, RE: 283, 'FP&A': 230, AVI: 80, RDI: 82 },
+  // The doc's cells are fractions (231.5 / 250.02 / 250.02 / 92.6 / 101.86 =
+  // 926) displayed rounded — 232/250/250/93/102, which sums to 927. Pinned
+  // here as the largest-remainder rounding that keeps the doc's 926 total, so
+  // PE reads 231 where the sheet displays 232.
+  'w-winter-27': { PE: 231, RE: 250, 'FP&A': 250, AVI: 93, RDI: 102 },
 };
 
 /** The cohort's program goals, or null unless they name exactly `programs`. */
@@ -387,6 +394,47 @@ function atDayNear(byDay: Map<number, number>, day: number): number | null {
  *  It is filtered out HERE rather than in the UI, so no Columbia figure exists
  *  anywhere in the payload — the same rule the rest of this file follows. */
 const COLUMBIA_PROGRAMS = new Set(['AI']);
+
+/** The history reader's program keys → the program codes the rest of the page
+ *  (and the "Program ROAS Analysis" tab, via its aliases) uses. Columbia's AI is
+ *  deliberately absent, so it can't enter the payload this way either. */
+const HIST_PROGRAM_CODES: Partial<Record<HistProgram, string>> = {
+  pe: 'PE', re: 'RE', fpa: 'FP&A', avi: 'AVI', rdi: 'RDI',
+};
+
+/** Closed Wharton cohorts the "Program ROAS Analysis" tab hasn't got a column
+ *  for yet, from the same tracker's per-cohort tab ("Wharton <Term> Cohort", as
+ *  /history reads it). That tab lags a rotation: on Dec 21 2026 it still ended
+ *  at C2 '26, so Fall 2026 was missing from the stack.
+ *
+ *  Only cohorts NEWER than the tab's last column are filled, so a column the
+ *  tab does carry is never rewritten. Counts are the per-cohort tab's B2C
+ *  enrollments (corporate excluded) — the ROAS tab's basis; the two agree
+ *  exactly on every cohort both carry (Fall 2025 – Spring 2026, checked Dec 21
+ *  2026). `sheetTotal` is that tab's own excl.-B2B total, so buildProgramMix
+ *  drops the cohort if its programs stop adding up to it. */
+function fillMixFromCohortTabs(
+  mix: CohortProgramMix[] | null,
+  history: HistCohort[] | null,
+  activeCohort: string,
+): CohortProgramMix[] | null {
+  if (!history) return mix;
+  const newest = mix && mix.length > 0 ? Math.max(...mix.map(c => c.order)) : -Infinity;
+  const extra: CohortProgramMix[] = [];
+  for (const h of history) {
+    if (h.school !== 'wharton' || h.inProgress || h.term === activeCohort || h.order <= newest) continue;
+    const byProgram: Record<string, number> = {};
+    for (const [key, block] of Object.entries(h.programs) as Array<[HistProgram, HistCohort['total']]>) {
+      const code = HIST_PROGRAM_CODES[key];
+      const n = block?.figures.enrolls;
+      if (code && typeof n === 'number') byProgram[code] = n;
+    }
+    if (Object.keys(byProgram).length === 0) continue;
+    extra.push({ cohort: h.term, order: h.order, byProgram, sheetTotal: h.total.figures.enrolls ?? null });
+  }
+  if (extra.length === 0) return mix;
+  return [...(mix ?? []), ...extra].sort((a, b) => a.order - b.order);
+}
 
 function buildProgramMix(
   mix: CohortProgramMix[] | null,
@@ -521,7 +569,7 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
   // — so it must never take the enrollment figures down with it.
   const prevWin = getCohortBefore(win);
   const historySheetId = process.env.GOOGLE_PACING_SHEET_ID;
-  const [card, history, cohortMix, priorPrograms, trackerFinals] = await Promise.all([
+  const [card, history, cohortMix, priorPrograms, trackerFinals, historyCohorts] = await Promise.all([
     readDeadlineTable(sheetId, wiring.deadlineTab, win.termLabel, readAt),
     historySheetId ? getClosedWhartonCohorts(historySheetId) : Promise.resolve([]),
     readProgramMixByCohort().catch(() => null),
@@ -531,6 +579,9 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
     // Reconciled finals: the held cohort's headline, and the basis every
     // earlier cohort's final is shown on (the live cohort is the doc's number).
     readTrackerCohortFinals().catch(() => null),
+    // Fills the Programs' Performance stack where the ROAS tab lags. Cached an
+    // hour (shared with /history); a miss only leaves that column out.
+    getHistory().then(r => (r.ok ? r.data.cohorts : null)).catch(() => null),
   ]);
   if (!card || card.cohortToDate === null) {
     return { ok: false, reason: `${win.termLabel} enrollment data is temporarily unavailable. Please try again shortly.` };
@@ -688,7 +739,10 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
     goalBasis,
     prior,
     comparisons,
-    programMix: buildProgramMix(cohortMix, win.termLabel, reconciles ? card.programs : [], closed),
+    programMix: buildProgramMix(
+      fillMixFromCohortTabs(cohortMix, historyCohorts, win.termLabel),
+      win.termLabel, reconciles ? card.programs : [], closed,
+    ),
     generatedAt: new Date().toISOString(),
   };
 }
