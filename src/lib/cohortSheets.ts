@@ -33,7 +33,13 @@ export const COHORT_SHEETS: Record<string, CohortSheet | undefined> = {
   'w-winter-27': {
     sheetId: () => process.env.WINTER27_PACING_SHEET_ID ?? '1PI3euN7O1W-wwW7djCCpL153yMAsdUItaDPvdhFfAk0',
     deadlineTab: 'Deadline Pacing Table V2',
-    goalsTab: 'Overall Goals',
+    // Not "Overall Goals" any more: in Dec 2026 that tab was renamed "Overall
+    // Goals & Forecast Details" and rebuilt with no "Winter 2027 Goal" row (and
+    // a different, 924-total program split). The labeled goal (B2, 926) and the
+    // Past Cohort Model program split that matches the deadline table's daily
+    // plan live on "Overall Goals - Data" — the agreed Winter 2027 goal set
+    // (Luke, Dec 21 2026), also pinned on the partner page.
+    goalsTab: 'Overall Goals - Data',
   },
   // Wharton — Fall 2026 Cohort Performance Doc (closed Oct 13 2026). Kept wired
   // so the partner page can hold on it between cohorts and the closed-cohort
