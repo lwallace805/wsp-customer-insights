@@ -502,7 +502,7 @@ export default function PaidAggregateDashboard() {
             {paidView ? (
               <>
                 {data.docTitle} · {data.cohortLabel}
-                {data.basis === 'day' && data.throughDate && (
+                {data.throughDate && (
                   <> · through {shortDate(data.throughDate)} (day {data.cohortDay} of cohort)</>
                 )}
                 {data.week !== null && (

@@ -43,13 +43,14 @@ export interface PaidAggregateData {
   partner: PartnerKey;
   cohortLabel: string;           // "Winter 2027"
   /** Wharton: the last week the current cohort has completed — every column
-   *  runs through it. CBS: the calendar's week of the active cohort. */
+   *  runs through it. CBS: the calendar's week, only when the last keyed day
+   *  (`throughDate`) can't be read. */
   week: number | null;
   /** That week's dates as the doc writes them ("11/3–11/9"), when known. */
   weekRange?: string | null;
   /** Which cut this payload is. Absent on CBS (always day-aligned). */
   basis?: PaidBasis;
-  /** 'day' basis: the last day counted (ISO) and its day number from open. */
+  /** 'day' basis and CBS: the last day counted (ISO) and its day number from open. */
   throughDate?: string | null;
   cohortDay?: number | null;
   /** Set when 'day' was asked for but couldn't be verified, so the payload
