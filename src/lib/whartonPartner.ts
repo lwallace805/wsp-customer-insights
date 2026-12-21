@@ -73,8 +73,9 @@ export interface WhartonProgramRow {
    *  which is why it is only ever drawn against this same program — never
    *  summed, and never shown as a cohort total. */
   priorSeries: Array<{ date: string; total: number }> | null;
-  /** This program's forecast: its share of the cohort goal, paced along the
-   *  prior cohort's cohort-level curve (see PRIOR_PROGRAM_FINALS). Null when
+  /** This program's forecast: its own goal when the cohort has program goals,
+   *  otherwise its share of the cohort goal (see PRIOR_PROGRAM_FINALS), paced
+   *  along the prior cohort's cohort-level curve. Null when
    *  there is no goal, no prior curve, or no prior program split that names
    *  exactly this cohort's programs — then no program has one, so the page
    *  never shows forecasts that don't add up to the goal. */
@@ -103,9 +104,20 @@ export interface WhartonProgramForecast {
 export interface WhartonPriorCohort {
   /** "Spring 2026" — the prior cohort's academic term name. */
   cohort: string;
-  /** The prior cohort's final enrollment — the flat-goal baseline. Equals
-   *  `goal` unless a PARTNER_GOAL_OVERRIDES entry rounds the goal. */
+  /** The prior cohort's final enrollment — the flat-goal baseline. The
+   *  tracker's reconciled "Total Enrollments" (corporate/B2B included) when
+   *  the tracker has a column for the term, else the history sheet's day-0
+   *  value. Equals `goal` only when the goal is held flat (goalBasis 'flat'). */
   final: number;
+  /** Where the prior cohort's day-by-day curve (`series`) ends. The curve is
+   *  the history sheet's, which counts individual enrollments only, so it can
+   *  end a few off `final` — Fall 2026: 953 against a 957 final on Nov 10 (4
+   *  corporate enrollments never keyed by day), and against 951 once the
+   *  tracker restated it on Dec 2. */
+  curveFinal: number;
+  /** Corporate (B2B) enrollments inside `final`; null when `final` is the
+   *  history sheet's own value or the tracker has no B2B row. */
+  b2b: number | null;
   /** The days-to-close both cohorts are compared at: how many days the active
    *  cohort's last KEYED day (`dataThrough`) is before its extended close.
    *  Computed from the keyed day, not today — the running total is that day's
@@ -117,8 +129,9 @@ export interface WhartonPriorCohort {
    *  rather than nearest-neighbored into a misaligned comparison. */
   totalAtSamePoint: number | null;
   /** The prior cohort's full curve re-dated onto this cohort's calendar (each
-   *  point placed at the date with the same days-to-close), ending at `final`
-   *  on the close date — i.e. the pace required to match the flat goal. */
+   *  point placed at the date with the same days-to-close), ending at
+   *  `curveFinal` on the close date — i.e. the pace that lands on the prior
+   *  cohort's result. */
   series: Array<{ date: string; total: number }>;
 }
 
@@ -134,8 +147,14 @@ export interface WhartonCohortComparisons {
     /** Running total when that cohort had `daysOut` days left; null when no
      *  row lands within 2 days (withheld, not approximated). */
     totalAtSamePoint: number | null;
+    /** Same basis as `WhartonPriorCohort.final`: the tracker's reconciled
+     *  total (B2B included) when it has the term, else the history sheet's. */
     final: number;
   }>;
+  /** True when every row's `final` is the tracker's reconciled total, so the
+   *  page can say the finals include corporate enrollments. False when any
+   *  row fell back to the history sheet's individual-only figure. */
+  finalsReconciled: boolean;
 }
 
 export interface WhartonProgramMix {
@@ -251,22 +270,6 @@ const PARTNER_GOAL_OVERRIDES: Record<string, number> = {
   'w-fall-26': 1000,
 };
 
-/** The PRIOR cohort's final enrollments by program, keyed by the calendar key
- *  of the cohort being forecast. Only the mix matters: each program's forecast
- *  is its share of these finals applied to the page's cohort goal, so the five
- *  program forecasts always add up to the goal whatever basis that goal is on.
- *
- *  Why not the prior cohort's own per-program daily curves: the only place
- *  they exist is the cohort doc's "<Term> Data" tab, and Fall 2026's is on a
- *  broken basis (Dec 8 2026: PE 964 / RE 209 / FP&A 192 / AVI 56 / RDI 53 —
- *  PE ~4x its real final, the rest ~70%). So every program is paced along the
- *  cohort-level prior curve instead, and the page says so.
- *
- *  Pinned rather than read live because a forecast shown to the partner
- *  shouldn't move when the tracker is restated after close (it has been,
- *  twice, for Fall 2026). Winter 2027 ← Fall 2026, read Dec 8 2026 from the
- *  Channel Performance tracker 16Me7… "Wharton Fall 2026 Cohort" tab,
- *  enrollments incl. B2B (total 951). */
 /** Per-program enrollment goals shown to the partner, keyed by the cohort being
  *  shown. When an entry exists the cohort goal is their SUM, each program's
  *  forecast lands on its own goal, and the flat-to-prior default is not used.
@@ -297,6 +300,25 @@ function programGoalsFor(cohortKey: string, programs: string[]): Map<string, num
   return new Map(programs.map(p => [p, goals[p]]));
 }
 
+/** The PRIOR cohort's final enrollments by program, keyed by the calendar key
+ *  of the cohort being forecast. Used only for a cohort WITHOUT per-program
+ *  goals of its own in PARTNER_PROGRAM_GOALS — with them, each forecast lands on its
+ *  program's goal instead, so the table can't name two targets for one
+ *  program. Only the mix matters: each program's forecast is its share of
+ *  these finals applied to the page's cohort goal, so the five program
+ *  forecasts always add up to the goal whatever basis that goal is on.
+ *
+ *  Why not the prior cohort's own per-program daily curves: the only place
+ *  they exist is the cohort doc's "<Term> Data" tab, and Fall 2026's is on a
+ *  broken basis (Dec 8 2026: PE 964 / RE 209 / FP&A 192 / AVI 56 / RDI 53 —
+ *  PE ~4x its real final, the rest ~70%). So every program is paced along the
+ *  cohort-level prior curve instead, and the page says so.
+ *
+ *  Pinned rather than read live because a forecast shown to the partner
+ *  shouldn't move when the tracker is restated after close (it has been,
+ *  twice, for Fall 2026). Winter 2027 ← Fall 2026, read Dec 8 2026 from the
+ *  Channel Performance tracker 16Me7… "Wharton Fall 2026 Cohort" tab,
+ *  enrollments incl. B2B (total 951). */
 const PRIOR_PROGRAM_FINALS: Record<string, Record<string, number>> = {
   'w-winter-27': { PE: 234, RE: 288, 'FP&A': 263, AVI: 80, RDI: 86 },
 };
@@ -327,7 +349,7 @@ function programForecasts(
   /** Program goals summing to `goal`: each forecast then lands on its own. */
   programGoals: Map<string, number> | null,
 ): Map<string, WhartonProgramForecast> | null {
-  if (goal === null || goal <= 0 || !prior || prior.final <= 0 || prior.series.length < 2) return null;
+  if (goal === null || goal <= 0 || !prior || prior.curveFinal <= 0 || prior.series.length < 2) return null;
   let weights = programGoals;
   if (!weights) {
     const split = PRIOR_PROGRAM_FINALS[cohortKey];
@@ -342,9 +364,12 @@ function programForecasts(
   const out = new Map<string, WhartonProgramForecast>();
   for (const p of programs) {
     const final = finals.get(p)!;
-    // The prior curve as a fraction of where it ended, applied to this
+    // The prior curve as a fraction of where IT ends, applied to this
     // program's final — the same pace that takes the cohort line to the goal.
-    const at = (priorTotal: number) => Math.round((final * priorTotal) / prior.final);
+    // Divided by `curveFinal`, not `final`: the curve is the history sheet's
+    // and can end a few off the tracker's reconciled final (Fall 2026's ends at
+    // 953), so dividing by `final` would land each forecast off its own close.
+    const at = (priorTotal: number) => Math.round((final * priorTotal) / prior.curveFinal);
     out.set(p, {
       final,
       atSamePoint: prior.totalAtSamePoint !== null ? at(prior.totalAtSamePoint) : null,
@@ -551,8 +576,9 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
     prevWin
       ? readPriorCohortProgramCurves(sheetId, prevWin.termLabel).catch(() => null)
       : Promise.resolve(null),
-    // Only a closed cohort has a reconciled final; the live one is the doc's number.
-    closed ? readTrackerCohortFinals().catch(() => null) : Promise.resolve(null),
+    // Reconciled finals: the held cohort's headline, and the basis every
+    // earlier cohort's final is shown on (the live cohort is the doc's number).
+    readTrackerCohortFinals().catch(() => null),
     // Fills the Programs' Performance stack where the ROAS tab lags. Cached an
     // hour (shared with /history); a miss only leaves that column out.
     getHistory().then(r => (r.ok ? r.data.cohorts : null)).catch(() => null),
@@ -590,6 +616,18 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
     ? Math.round((closeMs - utcOf(card.updatedThroughYmd)) / DAY_MS)
     : null;
 
+  // A closed cohort's final is shown on ONE basis everywhere on the page: the
+  // tracker's reconciled "Total Enrollments", corporate included — what the
+  // held view already headlined (957 for Fall 2026), and the basis the Winter
+  // 2027 goal was set on (Nov 10 2026). The history sheet's day-0 value (953)
+  // counts individual enrollments only and is the fallback for a term the
+  // tracker has no column for. The curves stay the history sheet's: there is
+  // no day-by-day B2B series, and they are never rescaled to meet the final.
+  const reconciledFinal = (term: string, historyFinal: number) => {
+    const t = trackerFinals?.get(term);
+    return t ? { final: t.total, b2b: t.b2b } : { final: historyFinal, b2b: null };
+  };
+
   const priorCurve = prevWin ? closedCohorts.find(c => c.label === prevWin.label) ?? null : null;
   let prior: WhartonPriorCohort | null = null;
   if (prevWin && priorCurve) {
@@ -598,7 +636,8 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
     const spanDays = Math.round((closeMs - utcOf(win.opens)) / DAY_MS);
     prior = {
       cohort: prevWin.termLabel,
-      final: priorCurve.final,
+      ...reconciledFinal(prevWin.termLabel, priorCurve.final),
+      curveFinal: priorCurve.final,
       daysToClose,
       totalAtSamePoint: daysToClose !== null ? atDayNear(priorCurve.byDay, daysToClose) : null,
       series: [...priorCurve.byDay.entries()]
@@ -650,8 +689,9 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
           rows: closedCohorts.slice(-3).reverse().map(c => ({
             cohort: termName(c.label),
             totalAtSamePoint: atDayNear(c.byDay, daysToClose),
-            final: c.final,
+            final: reconciledFinal(termName(c.label), c.final).final,
           })),
+          finalsReconciled: closedCohorts.slice(-3).every(c => trackerFinals?.has(termName(c.label)) ?? false),
         }
       : null;
 

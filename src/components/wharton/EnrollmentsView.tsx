@@ -70,11 +70,38 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
   );
   const colorOf = (program: string) => colors[program] ?? SERIES_COLORS[0];
   const ranked = [...data.programs].sort((a, b) => b.enrolls - a.enrolls);
+  // Program goals arrive all-or-none (the payload withholds a split that
+  // doesn't cover every program or doesn't sum to the cohort goal).
+  const programGoalTotal = data.programs.every(p => p.goal !== null) && data.programs.length > 0
+    ? data.programs.reduce((s, p) => s + (p.goal ?? 0), 0)
+    : null;
+  const pctOfGoal = (n: number, g: number | null) => (g !== null && g > 0 ? `${((n / g) * 100).toFixed(0)}%` : '—');
+
+  // The prior cohort's curve is individual enrollments only; its final can be
+  // a few off the tracker's reconciled final (Fall 2026: curve 953; final 957
+  // with 4 corporate enrollments on Nov 10, restated to 951 by Dec 2).
+  const priorGap = data.prior ? data.prior.final - data.prior.curveFinal : 0;
+  const priorGapIsB2B = data.prior !== null && priorGap > 0 && data.prior.b2b === priorGap;
+  const priorFinalText = data.prior
+    ? `${data.prior.final.toLocaleString()}${
+        data.prior.b2b ? `, including ${data.prior.b2b.toLocaleString()} corporate enrollment${data.prior.b2b === 1 ? '' : 's'}` : ''
+      }`
+    : '';
+
   // Forecasts are all-or-none in the payload, so one check covers the table.
   const forecastToDate = data.programs.every(p => p.forecast?.atSamePoint != null);
   const hasForecast = !closed && data.programs.length > 0 && data.programs.every(p => p.forecast);
   const sumOf = (pick: (p: WhartonProgramRow) => number) =>
     data.programs.reduce((s, p) => s + pick(p), 0);
+
+  // With program goals (goalBasis 'program') each forecast lands on its
+  // program's goal, so ONE column carries that number — headed "Goal" — instead
+  // of a "Forecast at close" column repeating it. A phone holds four columns;
+  // the rest go to sm+.
+  const hasGoals = programGoalTotal !== null;
+  const showToDate = hasForecast && forecastToDate;
+  const hasCloseCol = hasGoals || hasForecast;
+  const compactTable = hasGoals || hasForecast;
 
   // Cohort-comparison table derivations. The average is taken only over rows
   // whose same-day value exists, and its final is averaged over the SAME rows,
@@ -174,8 +201,8 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
               between an expression and a following HTML entity (&apos;). */}
           <p className="text-xs text-gray-500 mb-5">
             {`${goalBasis === 'program'
-              ? `The ${data.cohort} goal ${closed ? 'was' : 'is'} ${data.goal.toLocaleString()}, set program by program (${programGoalList}); ${data.prior.cohort} finished at ${data.prior.final.toLocaleString()}.`
-              : `The ${data.cohort} goal ${closed ? 'was' : 'is'} set ${goalVsPrior} the ${data.prior.cohort} cohort's final enrollment (${data.prior.final.toLocaleString()}).`} ${
+              ? `The ${data.cohort} goal ${closed ? 'was' : 'is'} ${data.goal.toLocaleString()}, set program by program (${programGoalList}); ${data.prior.cohort} finished at ${priorFinalText}.`
+              : `The ${data.cohort} goal ${closed ? 'was' : 'is'} set ${goalVsPrior} the ${data.prior.cohort} cohort's final enrollment (${priorFinalText}).`} ${
               closed
                 ? `Enrollment has closed, so this is the cohort's final result against that goal.`
                 : `Pacing compares each cohort at the same number of days before close — enrollment is heavily deadline-weighted, so the like-for-like point matters more than percent of goal.`
@@ -239,7 +266,9 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
               data.comparisons.daysOut === 0
                 ? 'Each cohort is shown at its close.'
                 : `Each cohort is measured at the same point in its countdown — ${data.comparisons.daysOut} days before close.`
-            } Earlier cohorts show their final enrollment; ${data.cohort} shows its goal.`}
+            } Earlier cohorts show their final enrollment${
+              data.comparisons.finalsReconciled ? ', corporate enrollments included' : ''
+            }; ${data.cohort} shows its goal.`}
           </p>
           <table className="w-full text-sm">
             <thead>
@@ -325,32 +354,37 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
           <table className="w-full text-sm">
             <thead>
               {/* The share bar is decoration on top of the number beside it, so
-                  it's the column that goes when there isn't room for four. */}
+                  it's the column that goes when there isn't room for four. With
+                  program goals or forecasts the share goes too on a phone:
+                  progress against those is the figure the reader came for. */}
               <tr className="text-gray-500 text-[10px] sm:text-xs uppercase tracking-wider border-b border-white/10">
                 <th className="text-left font-medium pb-2">Program</th>
-                <th className={`text-right font-medium pb-2 sm:w-24 ${hasForecast ? 'px-2 sm:px-3' : 'px-3 w-24'}`}>
-                  {hasForecast ? (
+                <th className={`text-right font-medium pb-2 sm:w-24 ${compactTable ? 'px-2 sm:px-3' : 'px-3 w-24'}`}>
+                  {compactTable ? (
                     <><span className="sm:hidden">Enrolled</span><span className="hidden sm:inline">Enrollments</span></>
                   ) : 'Enrollments'}
                 </th>
-                {hasForecast && forecastToDate && (
+                {showToDate && (
                   <th className="text-right font-medium pb-2 px-2 sm:px-3">Forecast to date</th>
                 )}
-                {hasForecast && (
-                  <th className="text-right font-medium pb-2 pl-2 sm:px-3">{goalBasis === 'program' ? 'Goal' : 'Forecast at close'}</th>
+                {hasCloseCol && (
+                  <th className="text-right font-medium pb-2 pl-2 sm:px-3">{hasGoals ? 'Goal' : 'Forecast at close'}</th>
                 )}
-                <th className={`text-right font-medium pb-2 w-16 ${hasForecast ? 'hidden sm:table-cell' : ''}`}>Share</th>
-                <th className={`pl-4 hidden sm:table-cell ${hasForecast ? 'w-1/5' : 'w-1/3'}`} />
+                {hasGoals && (
+                  <th className={`text-right font-medium pb-2 pl-2 sm:pl-3 w-16 ${showToDate ? 'hidden sm:table-cell' : ''}`}>% of goal</th>
+                )}
+                <th className={`text-right font-medium pb-2 w-16 ${compactTable ? 'hidden sm:table-cell' : ''}`}>Share</th>
+                <th className={`pl-4 hidden sm:table-cell ${compactTable ? 'w-1/5' : 'w-1/3'}`} />
               </tr>
             </thead>
             <tbody>
               {ranked.map(p => (
                 <tr key={p.program} className="border-b border-white/5">
                   <td className="py-2.5 text-gray-200">{p.program}</td>
-                  <td className={`py-2.5 text-right tabular-nums text-white font-medium ${hasForecast ? 'px-2 sm:px-3' : 'px-3'}`}>
+                  <td className={`py-2.5 text-right tabular-nums text-white font-medium ${compactTable ? 'px-2 sm:px-3' : 'px-3'}`}>
                     {p.enrolls.toLocaleString()}
                   </td>
-                  {hasForecast && forecastToDate && p.forecast?.atSamePoint != null && (
+                  {showToDate && p.forecast?.atSamePoint != null && (
                     <td className="py-2.5 px-2 sm:px-3 text-right tabular-nums text-gray-300 whitespace-nowrap">
                       {p.forecast.atSamePoint.toLocaleString()}
                       {/* Own line on a phone, where four columns leave no room beside the number. */}
@@ -360,12 +394,17 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
                       </span>
                     </td>
                   )}
-                  {hasForecast && p.forecast && (
+                  {hasCloseCol && (
                     <td className="py-2.5 pl-2 sm:px-3 text-right tabular-nums text-gray-300">
-                      {p.forecast.final.toLocaleString()}
+                      {(hasGoals ? p.goal : p.forecast?.final)?.toLocaleString() ?? '—'}
                     </td>
                   )}
-                  <td className={`py-2.5 text-right tabular-nums text-gray-400 ${hasForecast ? 'hidden sm:table-cell' : ''}`}>
+                  {hasGoals && (
+                    <td className={`py-2.5 pl-2 sm:pl-3 text-right tabular-nums text-gray-400 ${showToDate ? 'hidden sm:table-cell' : ''}`}>
+                      {pctOfGoal(p.enrolls, p.goal)}
+                    </td>
+                  )}
+                  <td className={`py-2.5 text-right tabular-nums text-gray-400 ${compactTable ? 'hidden sm:table-cell' : ''}`}>
                     {share(p.enrolls).toFixed(0)}%
                   </td>
                   <td className="py-2.5 pl-4 hidden sm:table-cell">
@@ -381,20 +420,25 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
               ))}
               <tr>
                 <td className="py-3 font-medium text-gray-200">Total</td>
-                <td className={`py-3 text-right tabular-nums text-white font-semibold ${hasForecast ? 'px-2 sm:px-3' : 'px-3'}`}>
+                <td className={`py-3 text-right tabular-nums text-white font-semibold ${compactTable ? 'px-2 sm:px-3' : 'px-3'}`}>
                   {keyedTotal.toLocaleString()}
                 </td>
-                {hasForecast && forecastToDate && (
+                {showToDate && (
                   <td className="py-3 px-2 sm:px-3 text-right tabular-nums text-gray-200">
                     {sumOf(p => p.forecast?.atSamePoint ?? 0).toLocaleString()}
                   </td>
                 )}
-                {hasForecast && (
-                  <td className="py-3 pl-2 sm:px-3 text-right tabular-nums text-gray-200">
-                    {sumOf(p => p.forecast?.final ?? 0).toLocaleString()}
+                {hasCloseCol && (
+                  <td className="py-3 pl-2 sm:px-3 text-right tabular-nums text-gray-200 font-medium">
+                    {(programGoalTotal ?? sumOf(p => p.forecast?.final ?? 0)).toLocaleString()}
                   </td>
                 )}
-                <td className={`py-3 text-right tabular-nums text-gray-400 ${hasForecast ? 'hidden sm:table-cell' : ''}`}>100%</td>
+                {hasGoals && (
+                  <td className={`py-3 pl-2 sm:pl-3 text-right tabular-nums text-gray-400 ${showToDate ? 'hidden sm:table-cell' : ''}`}>
+                    {pctOfGoal(keyedTotal, programGoalTotal)}
+                  </td>
+                )}
+                <td className={`py-3 text-right tabular-nums text-gray-400 ${compactTable ? 'hidden sm:table-cell' : ''}`}>100%</td>
                 <td className="hidden sm:table-cell" />
               </tr>
             </tbody>
@@ -429,11 +473,17 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
               ? ` The curve is as keyed daily and ends at ${keyedTotal.toLocaleString()}${data.dataThrough ? ` on ${shortDate(data.dataThrough)}` : ''}; the reconciled final is ${data.reconciled.total.toLocaleString()}.`
               : ''
           }${
-            data.prior
-              ? ` The ${data.prior.cohort} curve is aligned by days before close and runs to its final of ${data.prior.final.toLocaleString()}${
-                  data.goal === data.prior.final ? ' — the pace that matches the goal.' : `; the ${data.cohort} goal is ${data.goal?.toLocaleString() ?? '—'}.`
-                }`
-              : ''
+            !data.prior
+              ? ''
+              : priorGap === 0
+                ? ` The ${data.prior.cohort} curve is aligned by days before close and runs to its final of ${data.prior.final.toLocaleString()}${
+                    data.goal === data.prior.final ? ' — the pace that matches the goal.' : `; the ${data.cohort} goal is ${data.goal?.toLocaleString() ?? '—'}.`
+                  }`
+                : ` The ${data.prior.cohort} curve is aligned by days before close and runs to ${data.prior.curveFinal.toLocaleString()} at close; ${
+                    priorGapIsB2B
+                      ? `its final of ${data.prior.final.toLocaleString()} also counts ${priorGap.toLocaleString()} corporate enrollment${priorGap === 1 ? '' : 's'} that ${priorGap === 1 ? 'was' : 'were'} not recorded by day.`
+                      : `its reconciled final is ${data.prior.final.toLocaleString()}.`
+                  }${data.goal !== null && data.goal !== data.prior.final ? ` The ${data.cohort} goal is ${data.goal.toLocaleString()}.` : ''}`
           }`}
           prior={data.prior ? {
             cohort: data.prior.cohort,

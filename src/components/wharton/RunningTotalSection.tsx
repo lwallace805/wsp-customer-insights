@@ -57,14 +57,16 @@ export default function RunningTotalSection({
   const active = selected === ALL ? null : programs.find(p => p.program === selected) ?? null;
   const choose = (value: string) => { setSelected(value); setOpen(false); };
 
-  // One program is drawn against its own forecast — its share of the goal,
-  // paced along the prior cohort's curve — or, without one, against the same
-  // program a cohort ago when that grid is usable. The cohort goal is NOT drawn
-  // over one program: a 953 line above a single program's curve would read as
-  // that program's target.
+  // One program is drawn against its own forecast — its goal (or, without
+  // program goals, its share of the cohort goal) paced along the prior
+  // cohort's curve — or, without one, against the same program a cohort ago
+  // when that grid is usable. The cohort goal is NEVER drawn over one program:
+  // a cohort-sized line above a single program's curve would read as that
+  // program's target. A program gets a goal line only when it has its own goal
+  // (the cohort goal is set by program), and its forecast ends on that line.
   const chartSeries = active ? active.series : series;
   const chartColor = active ? colors[active.program] : totalColor;
-  const chartGoal = active ? null : goal;
+  const chartGoal = active ? active.goal : goal;
   const chartPrior = active
     ? active.forecast
       ? { label: `${active.program} forecast`, series: active.forecast.series }
@@ -141,6 +143,10 @@ export default function RunningTotalSection({
                 : chartPrior && prior
                   ? `, against ${prior.cohort}'s ${active.program} at the same number of days before close.`
                   : `. No forecast or ${prior?.cohort ?? 'prior cohort'} comparison is available for this program.`
+            }${
+              active.goal !== null && !active.forecast
+                ? ` The ${active.program} goal is ${active.goal.toLocaleString()}.`
+                : ''
             }`
           : description}
       </p>

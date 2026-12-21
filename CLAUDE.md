@@ -60,7 +60,8 @@ outside the internal Google gate, and it is deliberately narrow:
   Still excluded: leads, spend, CVR, Columbia data, and — critically — the
   **internal budget/plan trajectory** (the cohort doc's "Forecast Enrollments"
   column and its endpoint). The only pace baseline shown externally is the prior
-  cohort's own curve, which ends at the flat goal by definition. Anything absent
+  cohort's own curve (which ends at the prior final, less any corporate
+  enrollments that weren't keyed by day). Anything absent
   from the payload cannot leak onto the page through a later UI edit. Keep it
   that way when adding to this surface.
 - **Access** (`src/lib/partnerAccess.ts`): a shared password is exchanged at
@@ -87,10 +88,19 @@ outside the internal Google gate, and it is deliberately narrow:
   included — 957 for Fall 2026), because the doc's deadline table stops at its
   daily-keyed day-0 total (944) and is never reconciled. The running total and
   program split stay on the doc's keyed basis and the page footnotes the gap.
-  Note the finals used for the goal and the comparison table are still the AN
-  Summary's day-0 values (closer to the tracker's excl.-B2B row), so bases are
-  mixed by a few enrollments; moving everything to one basis is a deliberate
-  scope decision, not a quick edit.
+- **Closed-cohort finals** (decided Nov 10 2026). Every closed cohort's final
+  on the page — the prior cohort in the pace section, and each row of the
+  comparison table — is the tracker Summary's reconciled "Total Enrollments"
+  (B2B included; Fall 2026 957 on Nov 10, restated to 951 by Dec 2; Spring 2026
+  1,002, Winter 2026 1,022), falling back to the AN Summary day-0 value only for
+  a term the tracker has no column for. The prior-cohort *curves* stay the AN
+  Summary's (individual enrollments only, so Fall 2026's ends at 953) and are
+  footnoted, never rescaled; `prior.curveFinal` carries where the curve ends.
+  `readTrackerCohortFinals()` reads only the unbroken run of term columns right
+  of "Term" — the same row continues into CBS and "Wharton Programs" blocks whose
+  cells overwrote Winter/Spring 2026 with 0 before that was fixed. (The Nov 10
+  plan also pinned a 957 goal flat to Fall 2026; the Dec 21 program goals below
+  replaced it.)
 - **Middleware** runs the partner branch before NextAuth. The partner cookie is
   accepted on `/wharton` and `/api/wharton` only; an internal Google session also
   works, so staff following the nav link aren't asked for the partner password.
@@ -142,8 +152,12 @@ outside the internal Google gate, and it is deliberately narrow:
   Fall 2026 Data tab's per-program curves are on a broken basis (PE 964). The
   running total's program view draws the forecast in place of the withheld
   same-program prior curve; the by-program table shows forecast to date and at
-  close. A new cohort needs its own `PRIOR_PROGRAM_FINALS` entry or no program
-  forecast is shown.
+  close. With program goals the table heads that one column "Goal" (plus "% of
+  goal") rather than a goal and a different "forecast at close" for the same
+  program. The curve is scaled by `prior.curveFinal` (where the AN Summary curve
+  ends), never `prior.final` (the tracker's reconciled total), or forecasts land
+  off their own close. A new cohort needs a `PARTNER_PROGRAM_GOALS` entry or a
+  `PRIOR_PROGRAM_FINALS` entry, or no program forecast is shown.
 - **Cross-cohort program history** (the Programs' Performance stack) is the one
   figure NOT from the cohort doc: `readProgramMixByCohort()` reads the tracker's
   "Program ROAS Analysis" tab, enrollment block only. Two traps live there — it
