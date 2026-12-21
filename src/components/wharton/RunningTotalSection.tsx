@@ -9,6 +9,8 @@ interface ProgramSeries {
   series: Array<{ date: string; total: number }>;
   priorSeries: Array<{ date: string; total: number }> | null;
   forecast: { final: number; series: Array<{ date: string; total: number }> } | null;
+  /** The program's own goal, when the cohort goal is set by program. */
+  goal: number | null;
 }
 
 const ALL = '__all__';
@@ -133,7 +135,9 @@ export default function RunningTotalSection({
         {active
           ? `${active.program} enrollments to date${
               active.forecast && prior
-                ? `, against the ${active.program} forecast: its share of the ${goal?.toLocaleString() ?? ''} goal (${active.forecast.final.toLocaleString()}), paced along ${prior.cohort}'s enrollment curve by days before close.`
+                ? active.goal !== null
+                  ? `, against the ${active.program} forecast: its ${active.goal.toLocaleString()} goal, paced along ${prior.cohort}'s enrollment curve by days before close.`
+                  : `, against the ${active.program} forecast: its share of the ${goal?.toLocaleString() ?? ''} goal (${active.forecast.final.toLocaleString()}), paced along ${prior.cohort}'s enrollment curve by days before close.`
                 : chartPrior && prior
                   ? `, against ${prior.cohort}'s ${active.program} at the same number of days before close.`
                   : `. No forecast or ${prior?.cohort ?? 'prior cohort'} comparison is available for this program.`
@@ -150,7 +154,9 @@ export default function RunningTotalSection({
           <span className="flex items-center gap-1.5 text-xs text-gray-400">
             <span className="inline-block w-4 border-t border-dashed" style={{ borderColor: '#9aa4b2' }} />
             {active
-              ? active.forecast ? `${chartPrior.label} · ${active.forecast.final.toLocaleString()} at close` : `${chartPrior.label} (prior cohort)`
+              ? active.forecast
+                ? `${chartPrior.label} · ${active.forecast.final.toLocaleString()} ${active.goal !== null ? 'goal' : 'at close'}`
+                : `${chartPrior.label} (prior cohort)`
               : `${prior?.cohort} (prior cohort)`}
           </span>
         )}
