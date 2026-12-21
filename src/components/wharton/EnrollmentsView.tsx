@@ -3,7 +3,7 @@ import { ProgramMixChart } from './Charts';
 import RunningTotalSection from './RunningTotalSection';
 import { SERIES_COLORS, longDate, programColors, shortDate } from './shared';
 
-function Shell({ children }: { children: React.ReactNode }) {
+function Shell({ children, goalNote }: { children: React.ReactNode; goalNote?: string }) {
   return (
     <div className="max-w-5xl mx-auto px-6 py-10 sm:py-14">
       <header className="mb-8">
@@ -15,8 +15,8 @@ function Shell({ children }: { children: React.ReactNode }) {
       {children}
       <footer className="mt-12 pt-6 border-t border-white/10 text-xs text-gray-500">
         Prepared by Wall Street Prep. Figures are enrollments recorded in the cohort tracker and are
-        updated each business day while enrollment is open. Goals are set in line with the prior
-        cohort&apos;s final enrollment.
+        updated each business day while enrollment is open.{' '}
+        {goalNote ?? `The cohort goal is set in line with the prior cohort's final enrollment.`}
       </footer>
     </div>
   );
@@ -47,6 +47,14 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
   // and the table's own total are taken over the keyed figure, and the gap is
   // spelled out under the table rather than left as a sum that doesn't match.
   const keyedTotal = data.reconciled?.keyedTotal ?? data.total;
+  // How the goal is worded everywhere it appears. 'program' goals are set per
+  // program, so the page must not call them "flat to" the prior cohort.
+  const goalBasis = data.goalBasis;
+  const goalVsPrior = goalBasis === 'flat' ? 'flat to' : 'in line with';
+  const programGoalList = data.programs
+    .filter(p => p.goal !== null)
+    .map(p => `${p.program} ${p.goal!.toLocaleString()}`)
+    .join(', ');
   const unattributed = data.reconciled ? data.reconciled.total - data.reconciled.keyedTotal : 0;
   // Share of enrollments to date — a mix figure, not progress against a target.
   const share = (n: number) => (keyedTotal > 0 ? (n / keyedTotal) * 100 : 0);
@@ -70,9 +78,15 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
   const pctOfGoal = (n: number, g: number | null) => (g !== null && g > 0 ? `${((n / g) * 100).toFixed(0)}%` : '—');
 
   // The prior cohort's curve is individual enrollments only; its final can be
-  // a few higher once corporate enrollments are counted (Fall 2026: 953 vs 957).
+  // a few off the tracker's reconciled final (Fall 2026: curve 953; final 957
+  // with 4 corporate enrollments on Nov 10, restated to 951 by Dec 2).
   const priorGap = data.prior ? data.prior.final - data.prior.curveFinal : 0;
   const priorGapIsB2B = data.prior !== null && priorGap > 0 && data.prior.b2b === priorGap;
+  const priorFinalText = data.prior
+    ? `${data.prior.final.toLocaleString()}${
+        data.prior.b2b ? `, including ${data.prior.b2b.toLocaleString()} corporate enrollment${data.prior.b2b === 1 ? '' : 's'}` : ''
+      }`
+    : '';
 
   // Forecasts are all-or-none in the payload, so one check covers the table.
   const forecastToDate = data.programs.every(p => p.forecast?.atSamePoint != null);
@@ -80,9 +94,10 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
   const sumOf = (pick: (p: WhartonProgramRow) => number) =>
     data.programs.reduce((s, p) => s + pick(p), 0);
 
-  // With program goals each forecast lands on its program's goal, so ONE column
-  // carries that number — headed "Goal" — instead of a "Forecast at close"
-  // column repeating it. A phone holds four columns; the rest go to sm+.
+  // With program goals (goalBasis 'program') each forecast lands on its
+  // program's goal, so ONE column carries that number — headed "Goal" — instead
+  // of a "Forecast at close" column repeating it. A phone holds four columns;
+  // the rest go to sm+.
   const hasGoals = programGoalTotal !== null;
   const showToDate = hasForecast && forecastToDate;
   const hasCloseCol = hasGoals || hasForecast;
@@ -102,7 +117,7 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
     : null;
 
   return (
-    <Shell>
+    <Shell goalNote={goalBasis === 'program' ? 'The cohort goal is the sum of the program goals.' : undefined}>
       {/* ── Closed-cohort notice ─────────────────────────────────────────── */}
       {closed && (
         <div
@@ -139,7 +154,7 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
                 <dd className="text-gray-200 tabular-nums">
                   {data.goal.toLocaleString()}
                   <span className="text-gray-500">
-                    {` · ${data.goal === data.prior.final ? 'flat to' : 'in line with'} ${data.prior.cohort}`}
+                    {goalBasis === 'program' ? ' · set by program' : ` · ${goalVsPrior} ${data.prior.cohort}`}
                   </span>
                 </dd>
               </div>
@@ -185,9 +200,9 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
           {/* One template literal, not JSX text: the compiler drops the space
               between an expression and a following HTML entity (&apos;). */}
           <p className="text-xs text-gray-500 mb-5">
-            {`The ${data.cohort} goal ${closed ? 'was' : 'is'} set ${data.goal === data.prior.final ? 'flat to' : 'in line with'} the ${data.prior.cohort} cohort's final enrollment (${data.prior.final.toLocaleString()}${
-              data.prior.b2b ? `, including ${data.prior.b2b.toLocaleString()} corporate enrollment${data.prior.b2b === 1 ? '' : 's'}` : ''
-            }). ${
+            {`${goalBasis === 'program'
+              ? `The ${data.cohort} goal ${closed ? 'was' : 'is'} ${data.goal.toLocaleString()}, set program by program (${programGoalList}); ${data.prior.cohort} finished at ${priorFinalText}.`
+              : `The ${data.cohort} goal ${closed ? 'was' : 'is'} set ${goalVsPrior} the ${data.prior.cohort} cohort's final enrollment (${priorFinalText}).`} ${
               closed
                 ? `Enrollment has closed, so this is the cohort's final result against that goal.`
                 : `Pacing compares each cohort at the same number of days before close — enrollment is heavily deadline-weighted, so the like-for-like point matters more than percent of goal.`
@@ -429,18 +444,14 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
             </tbody>
           </table>
         )}
-        {(hasGoals || (hasForecast && data.prior && data.goal !== null)) && (
+        {hasForecast && data.prior && data.goal !== null && (
           <p className="text-[11px] text-gray-500 mt-4 leading-relaxed">
-            {[
-              programGoalTotal !== null
-                ? `Each program's goal is held flat to that program's ${data.prior?.cohort ?? 'prior cohort'} final enrollment; together they make up the ${programGoalTotal.toLocaleString()} cohort goal.`
-                : null,
-              hasForecast && data.prior && data.goal !== null
-                ? `${hasGoals ? "Each program's forecast is that goal" : `Each program's forecast is its share of the ${data.goal.toLocaleString()} cohort goal, split by ${data.prior.cohort}'s program mix, and`} paced along ${data.prior.cohort}'s enrollment curve by days before close${
-                    forecastToDate && data.prior.daysToClose !== null ? ` — "to date" is where that pace stood with ${data.prior.daysToClose} days to close, the same point as the enrollments beside it` : ''
-                  }. Programs are paced on the cohort-wide curve, not their own, and figures are rounded to whole enrollments.`
-                : null,
-            ].filter(Boolean).join(' ')}
+            {`${goalBasis === 'program'
+              ? `Each program's forecast runs to its own goal (together, the ${data.goal.toLocaleString()} cohort goal),`
+              : `Each program's forecast is its share of the ${data.goal.toLocaleString()} cohort goal, split by ${data.prior.cohort}'s program mix, and`
+            } paced along ${data.prior.cohort}'s enrollment curve by days before close${
+              forecastToDate && data.prior.daysToClose !== null ? ` — "to date" is where that pace stood with ${data.prior.daysToClose} days to close, the same point as the enrollments beside it` : ''
+            }. Programs are paced on the cohort-wide curve, not their own, and figures are rounded to whole enrollments.`}
           </p>
         )}
         {data.reconciled && unattributed !== 0 && data.programs.length > 0 && (
@@ -465,12 +476,14 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
             !data.prior
               ? ''
               : priorGap === 0
-                ? ` The ${data.prior.cohort} curve is aligned by days before close and runs to its final of ${data.prior.final.toLocaleString()} — the pace that matches the goal.`
+                ? ` The ${data.prior.cohort} curve is aligned by days before close and runs to its final of ${data.prior.final.toLocaleString()}${
+                    data.goal === data.prior.final ? ' — the pace that matches the goal.' : `; the ${data.cohort} goal is ${data.goal?.toLocaleString() ?? '—'}.`
+                  }`
                 : ` The ${data.prior.cohort} curve is aligned by days before close and runs to ${data.prior.curveFinal.toLocaleString()} at close; ${
                     priorGapIsB2B
                       ? `its final of ${data.prior.final.toLocaleString()} also counts ${priorGap.toLocaleString()} corporate enrollment${priorGap === 1 ? '' : 's'} that ${priorGap === 1 ? 'was' : 'were'} not recorded by day.`
                       : `its reconciled final is ${data.prior.final.toLocaleString()}.`
-                  }`
+                  }${data.goal !== null && data.goal !== data.prior.final ? ` The ${data.cohort} goal is ${data.goal.toLocaleString()}.` : ''}`
           }`}
           prior={data.prior ? {
             cohort: data.prior.cohort,
@@ -483,8 +496,8 @@ export default function EnrollmentsView({ data }: { data: WhartonPartnerResult }
             program: p.program,
             series: p.series,
             priorSeries: p.priorSeries,
-            goal: p.goal,
             forecast: p.forecast,
+            goal: p.goal,
           }))}
           colors={colors}
           totalColor={SERIES_COLORS[0]}
