@@ -116,10 +116,22 @@ outside the internal Google gate, and it is deliberately narrow:
   are withheld — the Winter 2027 doc's "Fall 2026 Data" tab ends at 686 against
   Fall 2026's 953, a narrower enrollment basis that would have drawn every program
   ~28% under where it really closed.
+- **Goal** (Dec 21 2026, Luke, cleared to show Wharton): Winter 2027's goal is
+  **924, set by program** — `PARTNER_PROGRAM_GOALS` pins the cohort doc's
+  "Overall Goals & Forecast Details" tab "Goal Enrollments" column (PE 249 / RE 283
+  / FP&A 230 / AVI 80 / RDI 82); the cohort goal is their sum and the payload's
+  `goalBasis` is `'program'`, so the page says "set by program", not "flat to".
+  The tab's footnote total (1,053) is not shown — the program goals don't sum to
+  it — and nothing else from that tab (forecast details, spend, leads) is. A
+  cohort without an entry falls back to `PARTNER_GOAL_OVERRIDES`, then flat to
+  the prior final. Note the doc renamed "Overall Goals" → "Overall Goals &
+  Forecast Details", so `goalsTab: 'Overall Goals'` in `COHORT_SHEETS` no longer
+  resolves for Winter 2027.
 - **Per-program forecast** (Dec 8 2026 ask from the Wharton call): each program's
   forecast is its share of the page's cohort goal — split by the PRIOR cohort's
   program mix, pinned in `PRIOR_PROGRAM_FINALS` (Winter 2027 ← Fall 2026 tracker
-  incl. B2B: PE 234 / RE 288 / FP&A 263 / AVI 80 / RDI 86) — paced along the
+  incl. B2B: PE 234 / RE 288 / FP&A 263 / AVI 80 / RDI 86), or its own goal when
+  the cohort has `PARTNER_PROGRAM_GOALS` (Winter 2027 since Dec 21) — paced along the
   prior cohort's cohort-level AN Summary curve. The program forecasts therefore
   sum to the goal and to the cohort pace line. It is NOT the cohort doc's internal
   "Forecast Enrollments" column. Programs use the cohort-wide curve because the

@@ -7,7 +7,8 @@
 //   • Wharton ONLY — no Columbia/CBS figures anywhere in the payload
 //   • the goal shown defaults to FLAT to the prior cohort's own final, read
 //     live from the pacing sheet, with an optional per-cohort round-number
-//     override below — NEVER the internal budget / plan trajectory (the
+//     override, or per-program goals cleared to share (PARTNER_PROGRAM_GOALS:
+//     Winter 2027 = 924, Dec 21 2026) — NEVER the internal budget / plan trajectory (the
 //     "Forecast Enrollments" column, whose endpoint is a bigger number).
 //     The only pace baseline is the prior cohort's own curve.
 //
@@ -76,10 +77,16 @@ export interface WhartonProgramRow {
    *  exactly this cohort's programs — then no program has one, so the page
    *  never shows forecasts that don't add up to the goal. */
   forecast: WhartonProgramForecast | null;
+  /** This program's own goal, when the cohort's goal is set program by program
+   *  (PARTNER_PROGRAM_GOALS). Null otherwise, and null for every program unless
+   *  the goals name exactly this cohort's programs — so the page never shows
+   *  program goals that don't add up to the cohort goal. */
+  goal: number | null;
 }
 
 export interface WhartonProgramForecast {
-  /** Where the forecast lands at close: the program's share of `goal`. The
+  /** Where the forecast lands at close: the program's own goal when the cohort
+   *  has program goals, otherwise its share of `goal`. Either way the
    *  programs' finals sum exactly to `goal`. */
   final: number;
   /** The forecast at the active cohort's keyed day (`prior.daysToClose`) —
@@ -191,12 +198,20 @@ export interface WhartonPartnerData {
   /** False when the per-program columns don't reconcile to the cohort total; the
    *  page then shows the total alone rather than a split that doesn't add up. */
   breakdownReconciles: boolean;
-  /** The cohort's enrollment goal — a per-cohort override when one is set
+  /** The cohort's enrollment goal — the sum of PARTNER_PROGRAM_GOALS when the
+   *  cohort has them, else a per-cohort override when one is set
    *  (PARTNER_GOAL_OVERRIDES), otherwise the prior cohort's final total (the
    *  goal is held flat cohort-over-cohort, per the Aug 25 1-1), read live from
    *  the pacing sheet. Null when neither exists; the page then shows
    *  enrollments without a goal rather than substituting a number. */
   goal: number | null;
+  /** How `goal` was set, so the page can word it truthfully:
+   *  'flat'    — the prior cohort's final, held flat (the default);
+   *  'set'     — a deliberately chosen cohort number (PARTNER_GOAL_OVERRIDES);
+   *  'program' — the sum of per-program goals (PARTNER_PROGRAM_GOALS), which
+   *              ride on `programs[].goal`.
+   *  Null when there is no goal. */
+  goalBasis: 'flat' | 'set' | 'program' | null;
   prior: WhartonPriorCohort | null;
   /** Table of recent closed cohorts at the same days-to-close. Null when the
    *  history sheet can't be read or the active cohort has no keyed day yet. */
@@ -250,6 +265,31 @@ const PARTNER_GOAL_OVERRIDES: Record<string, number> = {
  *  twice, for Fall 2026). Winter 2027 ← Fall 2026, read Dec 8 2026 from the
  *  Channel Performance tracker 16Me7… "Wharton Fall 2026 Cohort" tab,
  *  enrollments incl. B2B (total 951). */
+/** Per-program enrollment goals shown to the partner, keyed by the cohort being
+ *  shown. When an entry exists the cohort goal is their SUM, each program's
+ *  forecast lands on its own goal, and the flat-to-prior default is not used.
+ *
+ *  Winter 2027 (set Dec 21 2026, Luke; cleared to show Wharton): the cohort
+ *  doc's "Overall Goals & Forecast Details" tab, "Goal Enrollments" column —
+ *  total 924. The tab's footnote says they derive from "a goal of 1,053 and
+ *  individual finance goals"; 1,053 is NOT shown, because these program goals
+ *  don't add up to it. Pinned, not read live, so a doc edit can't silently
+ *  change what the partner sees. Only the goals: the tab's forecast details,
+ *  spend and lead plans stay internal, and pacing stays on the prior cohort's
+ *  curve rather than the doc's "Forecast Enrollments" trajectory. */
+const PARTNER_PROGRAM_GOALS: Record<string, Record<string, number>> = {
+  'w-winter-27': { PE: 249, RE: 283, 'FP&A': 230, AVI: 80, RDI: 82 },
+};
+
+/** The cohort's program goals, or null unless they name exactly `programs`. */
+function programGoalsFor(cohortKey: string, programs: string[]): Map<string, number> | null {
+  const goals = PARTNER_PROGRAM_GOALS[cohortKey];
+  if (!goals) return null;
+  const keys = Object.keys(goals);
+  if (keys.length !== programs.length || !programs.every(p => p in goals)) return null;
+  return new Map(programs.map(p => [p, goals[p]]));
+}
+
 const PRIOR_PROGRAM_FINALS: Record<string, Record<string, number>> = {
   'w-winter-27': { PE: 234, RE: 288, 'FP&A': 263, AVI: 80, RDI: 86 },
 };
@@ -277,13 +317,21 @@ function programForecasts(
   programs: string[],
   goal: number | null,
   prior: WhartonPriorCohort | null,
+  /** Program goals summing to `goal`: each forecast then lands on its own. */
+  programGoals: Map<string, number> | null,
 ): Map<string, WhartonProgramForecast> | null {
-  const split = PRIOR_PROGRAM_FINALS[cohortKey];
-  if (!split || goal === null || goal <= 0 || !prior || prior.final <= 0 || prior.series.length < 2) return null;
-  const keys = Object.keys(split);
-  if (keys.length !== programs.length || !programs.every(p => p in split)) return null;
+  if (goal === null || goal <= 0 || !prior || prior.final <= 0 || prior.series.length < 2) return null;
+  let weights = programGoals;
+  if (!weights) {
+    const split = PRIOR_PROGRAM_FINALS[cohortKey];
+    if (!split) return null;
+    const keys = Object.keys(split);
+    if (keys.length !== programs.length || !programs.every(p => p in split)) return null;
+    weights = new Map(programs.map(p => [p, split[p]]));
+  }
 
-  const finals = apportion(goal, new Map(programs.map(p => [p, split[p]])));
+  // With program goals that sum to `goal` this returns them unchanged.
+  const finals = apportion(goal, weights);
   const out = new Map<string, WhartonProgramForecast>();
   for (const p of programs) {
     const final = finals.get(p)!;
@@ -556,9 +604,16 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
         }
       : null;
 
-  const goal = PARTNER_GOAL_OVERRIDES[win.key] ?? prior?.final ?? null;
+  // Program goals need the doc's split to reconcile — they are shown beside it.
+  const programGoals = reconciles ? programGoalsFor(win.key, card.programs.map(p => p.program)) : null;
+  const programGoalSum = programGoals ? [...programGoals.values()].reduce((s, v) => s + v, 0) : null;
+  const goal = programGoalSum ?? PARTNER_GOAL_OVERRIDES[win.key] ?? prior?.final ?? null;
+  const goalBasis: WhartonPartnerData['goalBasis'] =
+    programGoalSum !== null ? 'program'
+      : PARTNER_GOAL_OVERRIDES[win.key] !== undefined ? 'set'
+        : goal !== null ? 'flat' : null;
   const forecasts = reconciles
-    ? programForecasts(win.key, card.programs.map(p => p.program), goal, prior)
+    ? programForecasts(win.key, card.programs.map(p => p.program), goal, prior, programGoals)
     : null;
 
   return {
@@ -583,12 +638,14 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
           series: p.series,
           priorSeries: priorProgramSeries.get(p.program) ?? null,
           forecast: forecasts?.get(p.program) ?? null,
+          goal: programGoals?.get(p.program) ?? null,
         }))
       : [],
     series: card.series,
     dataThrough: card.updatedThroughYmd,
     breakdownReconciles: reconciles,
     goal,
+    goalBasis,
     prior,
     comparisons,
     programMix: buildProgramMix(cohortMix, win.termLabel, reconciles ? card.programs : [], closed),
