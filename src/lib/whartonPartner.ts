@@ -76,6 +76,26 @@ export interface WhartonProgramRow {
    *  which is why it is only ever drawn against this same program — never
    *  summed, and never shown as a cohort total. */
   priorSeries: Array<{ date: string; total: number }> | null;
+  /** This program's forecast: its own goal when the cohort has program goals,
+   *  otherwise its share of the cohort goal (see PRIOR_PROGRAM_FINALS), paced
+   *  along the prior cohort's cohort-level curve. Null when
+   *  there is no goal, no prior curve, or no prior program split that names
+   *  exactly this cohort's programs — then no program has one, so the page
+   *  never shows forecasts that don't add up to the goal. */
+  forecast: WhartonProgramForecast | null;
+}
+
+export interface WhartonProgramForecast {
+  /** Where the forecast lands at close: the program's share of `goal`. The
+   *  programs' finals sum exactly to `goal`. */
+  final: number;
+  /** The forecast at the active cohort's keyed day (`prior.daysToClose`) —
+   *  the number the program's `enrolls` is read against. Null whenever
+   *  `prior.totalAtSamePoint` is null (no prior row within 2 days). */
+  atSamePoint: number | null;
+  /** The forecast curve, one point per prior-curve date (already re-dated onto
+   *  this cohort's calendar), ending at `final` on the close date. */
+  series: Array<{ date: string; total: number }>;
 }
 
 export interface WhartonPriorCohort {
@@ -274,6 +294,86 @@ function programGoalsFor(entry: PartnerGoal | undefined, programs: string[]): Ma
   const sum = split.reduce((s, [, v]) => s + v, 0);
   const sameSet = split.length === programs.length && programs.every(p => p in entry.byProgram!);
   return sameSet && sum === entry.total ? new Map(split) : null;
+}
+
+/** The PRIOR cohort's final enrollments by program, keyed by the calendar key
+ *  of the cohort being forecast. Used only for a cohort WITHOUT per-program
+ *  goals of its own in PARTNER_GOALS — with them, each forecast lands on its
+ *  program's goal instead, so the table can't name two targets for one
+ *  program. Only the mix matters: each program's forecast is its share of
+ *  these finals applied to the page's cohort goal, so the five program
+ *  forecasts always add up to the goal whatever basis that goal is on.
+ *
+ *  Why not the prior cohort's own per-program daily curves: the only place
+ *  they exist is the cohort doc's "<Term> Data" tab, and Fall 2026's is on a
+ *  broken basis (Dec 8 2026: PE 964 / RE 209 / FP&A 192 / AVI 56 / RDI 53 —
+ *  PE ~4x its real final, the rest ~70%). So every program is paced along the
+ *  cohort-level prior curve instead, and the page says so.
+ *
+ *  Pinned rather than read live because a forecast shown to the partner
+ *  shouldn't move when the tracker is restated after close (it has been,
+ *  twice, for Fall 2026). Winter 2027 ← Fall 2026, read Dec 8 2026 from the
+ *  Channel Performance tracker 16Me7… "Wharton Fall 2026 Cohort" tab,
+ *  enrollments incl. B2B (total 951). */
+const PRIOR_PROGRAM_FINALS: Record<string, Record<string, number>> = {
+  'w-winter-27': { PE: 234, RE: 288, 'FP&A': 263, AVI: 80, RDI: 86 },
+};
+
+/** Splits `total` across programs in proportion to `weights`, as whole
+ *  enrollments that sum exactly to `total` (largest remainder). */
+function apportion(total: number, weights: Map<string, number>): Map<string, number> {
+  const sum = [...weights.values()].reduce((s, v) => s + v, 0);
+  const raw = [...weights].map(([k, w]) => ({ k, exact: (total * w) / sum }));
+  const out = new Map(raw.map(r => [r.k, Math.floor(r.exact)]));
+  let left = total - [...out.values()].reduce((s, v) => s + v, 0);
+  for (const r of [...raw].sort((a, b) => (b.exact % 1) - (a.exact % 1))) {
+    if (left-- <= 0) break;
+    out.set(r.k, out.get(r.k)! + 1);
+  }
+  return out;
+}
+
+/** Per-program forecasts for the shown cohort, or null unless the pinned prior
+ *  split names exactly the programs the doc carries. A partial split is
+ *  withheld whole — forecasts for four programs out of five would not add up
+ *  to the goal shown above them. */
+function programForecasts(
+  cohortKey: string,
+  programs: string[],
+  goal: number | null,
+  prior: WhartonPriorCohort | null,
+  /** The cohort's own program goals (programGoalsFor), already checked to name
+   *  exactly these programs and sum to `goal`. When present they ARE the
+   *  forecast finals. */
+  programGoals: Map<string, number> | null,
+): Map<string, WhartonProgramForecast> | null {
+  if (goal === null || goal <= 0 || !prior || prior.curveFinal <= 0 || prior.series.length < 2) return null;
+  let finals: Map<string, number>;
+  if (programGoals) {
+    finals = programGoals;
+  } else {
+    const split = PRIOR_PROGRAM_FINALS[cohortKey];
+    if (!split) return null;
+    const keys = Object.keys(split);
+    if (keys.length !== programs.length || !programs.every(p => p in split)) return null;
+    finals = apportion(goal, new Map(programs.map(p => [p, split[p]])));
+  }
+  const out = new Map<string, WhartonProgramForecast>();
+  for (const p of programs) {
+    const final = finals.get(p)!;
+    // The prior curve as a fraction of where IT ends, applied to this
+    // program's final — the same pace that takes the cohort line to the goal.
+    // Divided by `curveFinal`, not `final`: the curve is the history sheet's
+    // and can end a few off the tracker's reconciled final (Fall 2026's ends at
+    // 953), so dividing by `final` would land each forecast off its own close.
+    const at = (priorTotal: number) => Math.round((final * priorTotal) / prior.curveFinal);
+    out.set(p, {
+      final,
+      atSamePoint: prior.totalAtSamePoint !== null ? at(prior.totalAtSamePoint) : null,
+      series: prior.series.map(pt => ({ date: pt.date, total: at(pt.total) })),
+    });
+  }
+  return out;
 }
 
 /** Cumulative value at `day`, accepting a row up to 2 days away (exact first).
@@ -549,7 +649,11 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
       : null;
 
   const goalEntry = PARTNER_GOALS[win.key];
+  const goal = goalEntry?.total ?? prior?.final ?? null;
   const programGoals = programGoalsFor(goalEntry, card.programs.map(p => p.program));
+  const forecasts = reconciles
+    ? programForecasts(win.key, card.programs.map(p => p.program), goal, prior, programGoals)
+    : null;
 
   return {
     ok: true,
@@ -573,12 +677,13 @@ async function buildPartnerData(shown: ShownCohort, asOf: Date): Promise<Wharton
           goal: programGoals?.get(p.program) ?? null,
           series: p.series,
           priorSeries: priorProgramSeries.get(p.program) ?? null,
+          forecast: forecasts?.get(p.program) ?? null,
         }))
       : [],
     series: card.series,
     dataThrough: card.updatedThroughYmd,
     breakdownReconciles: reconciles,
-    goal: goalEntry?.total ?? prior?.final ?? null,
+    goal,
     prior,
     comparisons,
     programMix: buildProgramMix(cohortMix, win.termLabel, reconciles ? card.programs : [], closed),

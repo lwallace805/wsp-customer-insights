@@ -11,6 +11,7 @@ interface ProgramSeries {
   /** This program's own goal (flat to its prior-cohort final); null when the
    *  cohort has no program split. */
   goal: number | null;
+  forecast: { final: number; series: Array<{ date: string; total: number }> } | null;
 }
 
 const ALL = '__all__';
@@ -57,17 +58,21 @@ export default function RunningTotalSection({
   const active = selected === ALL ? null : programs.find(p => p.program === selected) ?? null;
   const choose = (value: string) => { setSelected(value); setOpen(false); };
 
-  // A program's prior curve comes from the prior cohort's own per-program grid.
-  // The cohort goal is NEVER drawn over one program — a 957 line above a single
-  // program's curve would read as that program's target. A program gets a goal
-  // line only when it has its own goal.
+  // One program is drawn against its own forecast — its goal (or, without
+  // program goals, its share of the cohort goal) paced along the prior
+  // cohort's curve — or, without one, against the same program a cohort ago
+  // when that grid is usable. The cohort goal is NEVER drawn over one program:
+  // a 957 line above a single program's curve would read as that program's
+  // target. A program gets a goal line only when it has its own goal.
   const chartSeries = active ? active.series : series;
   const chartColor = active ? colors[active.program] : totalColor;
   const chartGoal = active ? active.goal : goal;
   const chartPrior = active
-    ? (active.priorSeries && prior
+    ? active.forecast
+      ? { label: `${active.program} forecast`, series: active.forecast.series }
+      : active.priorSeries && prior
         ? { label: `${prior.cohort} ${active.program}`, series: active.priorSeries }
-        : undefined)
+        : undefined
     : prior;
 
   return (
@@ -131,11 +136,15 @@ export default function RunningTotalSection({
       <p className="text-xs text-gray-500 mb-4">
         {active
           ? `${active.program} enrollments to date${
-              chartPrior && prior
-                ? `, against ${prior.cohort}'s ${active.program} at the same number of days before close.`
-                : `. No ${prior?.cohort ?? 'prior cohort'} day-by-day comparison is available for this program.`
+              active.forecast && prior
+                ? active.goal !== null
+                  ? `, against the ${active.program} forecast: its ${active.goal.toLocaleString()} goal, flat to its ${prior.cohort} final, paced along ${prior.cohort}'s enrollment curve by days before close.`
+                  : `, against the ${active.program} forecast: its share of the ${goal?.toLocaleString() ?? ''} goal (${active.forecast.final.toLocaleString()}), paced along ${prior.cohort}'s enrollment curve by days before close.`
+                : chartPrior && prior
+                  ? `, against ${prior.cohort}'s ${active.program} at the same number of days before close.`
+                  : `. No forecast or ${prior?.cohort ?? 'prior cohort'} comparison is available for this program.`
             }${
-              active.goal !== null
+              active.goal !== null && !active.forecast
                 ? ` The ${active.program} goal of ${active.goal.toLocaleString()} is flat to its ${prior?.cohort ?? 'prior cohort'} final.`
                 : ''
             }`
@@ -150,7 +159,9 @@ export default function RunningTotalSection({
         {chartPrior && (
           <span className="flex items-center gap-1.5 text-xs text-gray-400">
             <span className="inline-block w-4 border-t border-dashed" style={{ borderColor: '#9aa4b2' }} />
-            {active ? `${chartPrior.label} (prior cohort)` : `${prior?.cohort} (prior cohort)`}
+            {active
+              ? active.forecast ? `${chartPrior.label} · ${active.forecast.final.toLocaleString()} at close` : `${chartPrior.label} (prior cohort)`
+              : `${prior?.cohort} (prior cohort)`}
           </span>
         )}
       </div>

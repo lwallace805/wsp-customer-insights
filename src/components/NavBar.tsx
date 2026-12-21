@@ -6,7 +6,7 @@ import {
   Home, BarChart2, MessageSquare, Lightbulb,
   GraduationCap, TrendingUp, ChevronDown, Layers,
   Phone, Mic, Gauge, GitBranch, Globe, ShoppingCart, Target, Megaphone, Mail,
-  ExternalLink, Wallet,
+  ExternalLink, Wallet, History,
 } from 'lucide-react';
 
 const CUSTOMER_INSIGHTS = [
@@ -29,6 +29,7 @@ const DASHBOARDS = [
   { href: '/paid-aggregate',              label: 'Paid Marketing Aggregate',  icon: Megaphone },
   { href: '/budget-pacing',               label: 'Budget Pacing — Wharton',   icon: Wallet },
   { href: '/channels',                    label: 'Channels — Paid vs Non-paid', icon: GitBranch },
+  { href: '/history',                     label: 'Historical Performance',    icon: History },
   // The external Wharton view. Opens in a new tab and is marked `external` so it
   // never highlights as the active internal page — it's a different audience's
   // surface that we keep a door to, not a section of the hub.

@@ -1,58 +1,62 @@
 // ─── Paid Marketing Aggregate — live reader ───────────────────────────────────
 //
-// Reads the "Paid Marketing Aggregate" tab of the Wharton funnel-analysis doc
-// (WHARTON_FUNNEL_DOC_ID). One tab, one very regular layout — parsed by LABEL,
-// never by fixed cell, so an inserted row/column doesn't silently repoint us.
+// Six metrics (leads, spend, enrollments, CPL, CPE, CVR) × ad platform × program,
+// actual vs forecast for the cohort open now, beside two prior cohorts at the
+// same point. One payload shape, two partners, each built from its own docs:
 //
-// Layout (verified 8/18/26):
-//   A1 = "Week", B1 = current cohort week (drives the sheet's own SUMIFS)
-//   Row 3 carries the program banners on a 6-column stride:
-//     A "Overall" | G "Overall (No RDI)" | M "PE" | S "RE" | Y "FP&A"
-//     AE "AVI" | AK "RDI"
-//   Six metric blocks stack down column A, each 9 rows tall:
-//     r+0  metric name           (+3 "Actuals", +4 "Forecasted")
-//     r+1  "Paid Channel" | <prior cohort A> | <prior cohort B> | Current | Current
-//     r+2… Google / Bing / Meta / LinkedIn
-//     r+6  Total
-//     r+7  "% Diff vs. Forecast"  value at +3
-//     r+8  "% Diff CoC"           value at +3
-//   Every program block repeats those rows at its own column offset.
+//   Wharton — summed from the WEEKLY program rows of the active cohort doc's
+//             "Paid WoW Performance & Goals V2" tab, and from the same tab's
+//             copies for prior cohorts. See getWhartonPaidAggregate below and
+//             whartonPaidWeekly.ts for the layout.
+//   CBS AI  — assembled from the CBS cohort doc's Paid WoW channel blocks, with
+//             priors from its daily per-cohort tabs. See getCbsPaidAggregate.
 //
-// IMPORTANT semantics, carried through to the UI:
-//   • The prior-cohort columns are WEEK-ALIGNED, not full-cohort: the sheet
-//     sums those cohorts with `week <= B1`, so week 9 compares to week 9.
-//   • "% Diff vs. Forecast" in the sheet is (Actual − Forecast) / ACTUAL, not
-//     / Forecast. We read the sheet's own value so the page matches the doc,
-//     and label it as the doc labels it.
-//   • These figures are PROGRAM-ATTRIBUTED paid only — the Overall column is
-//     the sum of the five program columns, so brand/generic spend that isn't
-//     tagged to a program is excluded. Total paid spend in the source tab is
-//     higher. Surfaced as a footnote on the page.
+// Until Nov 2026 the Wharton side read the "Paid Marketing Aggregate" tab of the
+// "Wharton Fall 2026 Funnel Analysis" doc. That tab is pinned to Fall 2026 (its
+// Current Cohort column SUMIFs the Fall doc), there is no Winter 2027 funnel
+// doc, and its prior columns hung off a hand-typed week cell (B1) that went
+// stale. Reading the cohort doc through the registry rotates with the cohort,
+// and the weekly rows let every column cover the same completed weeks.
 
 import { google } from 'googleapis';
 import { readPaidWoW, PAID_WOW_BASE_TAB, resolveVersionedTab } from '@/lib/sheets';
 import type { PaidRow } from '@/lib/sheets';
 import { cbsChannelDocId } from './channelTables';
-import { getActiveCohort, getCohortWeek } from '@/lib/cohortCalendar';
+import {
+  COHORT_WINDOWS, getActiveCohort, getCohortBefore, getCohortWeek, nowET, todayET,
+  type CohortWindow,
+} from '@/lib/cohortCalendar';
+import {
+  parseDailyPaidTab, sumDaily, forecastThrough, reconcileDaily, weekDates,
+  isoAddDays, dayCount, sumWeeksStarted, sumWeeksThenDays, materialGaps, type DailyPaidTab,
+} from './whartonPaidDaily';
+import { COHORT_SHEETS, getActiveCohortSheet } from '@/lib/cohortSheets';
 import { readCbsPaidDaily, reconcile } from './cbsPaidDaily';
 import type { CohortSlice, DailyTotals } from './cbsPaidDaily';
+import {
+  parseWeeklyPaidTab, reconcileWeekly, sumWeeks, weekStatus, WHARTON_PAID_CHANNELS,
+  ZERO, addVol, type Vol, type WeeklyPaidTab,
+} from './whartonPaidWeekly';
 import type { PartnerKey } from './partners';
 
-export const PAID_AGGREGATE_SHEET_ID =
+/** The Wharton funnel-analysis doc. No longer read for the current cohort —
+ *  only for its "Paid Data_<cohort>" tabs, copies of each closed cohort's Paid
+ *  WoW tab, which is where Winter 2026's weekly paid rows still live. */
+export const WHARTON_PAID_HISTORY_DOC_ID =
   process.env.WHARTON_FUNNEL_DOC_ID ?? '148mFYadfpPLFRVvo6hm4WHZhanUMmK18T2r9c5MlnVc';
-const TAB = 'Paid Marketing Aggregate';
 
-/** Which doc backs each partner's paid view. CBS has no funnel doc and no
- *  "Paid Marketing Aggregate" tab — see buildCbsPaidAggregate below. */
+/** Which doc backs each partner's paid view — the one a "share it with the
+ *  service account" prompt should name. */
 export function paidAggregateDocId(partner: PartnerKey): string {
-  return partner === 'cbs' ? cbsChannelDocId() : PAID_AGGREGATE_SHEET_ID;
+  if (partner === 'cbs') return cbsChannelDocId();
+  return getActiveCohortSheet('wharton')?.sheetId ?? WHARTON_PAID_HISTORY_DOC_ID;
 }
 
 export type {
   MetricKey, ChannelName, MetricRow, MetricBlock, ProgramBlock, PaidAggregateData,
 } from './paidAggregateTypes';
 import type {
-  MetricKey, ChannelName, MetricRow, MetricBlock, ProgramBlock, PaidAggregateData,
+  MetricKey, ChannelName, MetricRow, MetricBlock, ProgramBlock, PaidAggregateData, PaidBasis,
 } from './paidAggregateTypes';
 import { METRIC_KEYS, CHANNELS } from './paidAggregateTypes';
 export { METRIC_KEYS, CHANNELS } from './paidAggregateTypes';
@@ -80,124 +84,6 @@ export function getServiceAccountEmail(): string | null {
   }
 }
 
-/** Unformatted cells arrive as numbers already; `#DIV/0!`, "-" and blanks → null. */
-function N(v: unknown): number | null {
-  if (v === null || v === undefined) return null;
-  if (typeof v === 'number') return isFinite(v) ? v : null;
-  const s = String(v).trim();
-  if (s === '' || s === '-' || s.startsWith('#')) return null;
-  const n = parseFloat(s.replace(/[$,%]/g, '').replace(/,/g, ''));
-  return isNaN(n) ? null : n;
-}
-
-function S(v: unknown): string {
-  return String(v ?? '').trim();
-}
-
-// Map the sheet's metric-block heading to our key. Matched loosely on the
-// leading word so "CVR (L2E)" and a future "CVR (Lead→Enroll)" both land.
-function metricKeyFor(label: string): MetricKey | null {
-  const t = label.toLowerCase();
-  if (t.startsWith('leads')) return 'leads';
-  if (t.startsWith('spend')) return 'spend';
-  if (t.startsWith('enrollment')) return 'enrollments';
-  if (t.startsWith('cpl')) return 'cpl';
-  if (t.startsWith('cpe')) return 'cpe';
-  if (t.startsWith('cvr')) return 'cvr';
-  return null;
-}
-
-function channelFor(label: string): ChannelName | 'Total' | null {
-  const t = label.toLowerCase();
-  if (t === 'google') return 'Google';
-  if (t === 'bing' || t === 'microsoft' || t === 'microsoft ads') return 'Bing';
-  if (t === 'meta' || t === 'facebook') return 'Meta';
-  if (t === 'linkedin' || t === 'linked in') return 'LinkedIn';
-  if (t === 'total') return 'Total';
-  return null;
-}
-
-type Grid = unknown[][];
-
-function cell(grid: Grid, r: number, c: number): unknown {
-  return grid[r]?.[c];
-}
-
-/** Find the program banners on the banner row: any non-empty label that also
- *  has "Paid Channel" directly under a metric header at the same column. */
-function findPrograms(grid: Grid): { name: string; col: number }[] {
-  // The banner row is the row containing "Overall" in column A.
-  let bannerRow = -1;
-  for (let r = 0; r < Math.min(grid.length, 12); r++) {
-    if (S(cell(grid, r, 0)).toLowerCase() === 'overall') { bannerRow = r; break; }
-  }
-  if (bannerRow < 0) return [];
-  const row = grid[bannerRow] ?? [];
-  const out: { name: string; col: number }[] = [];
-  for (let c = 0; c < row.length; c++) {
-    const name = S(row[c]);
-    if (!name) continue;
-    // Confirm it heads a real block: a "Paid Channel" label appears in this
-    // column somewhere in the next few rows.
-    let confirmed = false;
-    for (let r = bannerRow + 1; r < Math.min(bannerRow + 8, grid.length); r++) {
-      if (S(cell(grid, r, c)).toLowerCase() === 'paid channel') { confirmed = true; break; }
-    }
-    if (confirmed) out.push({ name, col: c });
-  }
-  return out;
-}
-
-/** Row indices where a metric block starts, keyed off column A of the Overall
- *  block (every program repeats the same rows). */
-function findMetricBlocks(grid: Grid): { key: MetricKey; label: string; row: number }[] {
-  const out: { key: MetricKey; label: string; row: number }[] = [];
-  for (let r = 0; r < grid.length; r++) {
-    const label = S(cell(grid, r, 0));
-    if (!label) continue;
-    const key = metricKeyFor(label);
-    if (!key || out.some(o => o.key === key)) continue;
-    // A metric heading is followed on the next row by "Paid Channel".
-    if (S(cell(grid, r + 1, 0)).toLowerCase() !== 'paid channel') continue;
-    out.push({ key, label, row: r });
-  }
-  return out;
-}
-
-function parseBlock(
-  grid: Grid,
-  col: number,
-  block: { key: MetricKey; label: string; row: number },
-): MetricBlock | null {
-  const r = block.row;
-  const rows: MetricRow[] = [];
-  let diffVsForecast: number | null = null;
-  let diffCoC: number | null = null;
-
-  // Channel rows + Total live within the 8 rows below the header row.
-  for (let j = r + 2; j < Math.min(r + 10, grid.length); j++) {
-    const label = S(cell(grid, j, col));
-    if (!label) continue;
-    const ch = channelFor(label);
-    if (ch) {
-      rows.push({
-        channel: ch,
-        priorA: N(cell(grid, j, col + 1)),
-        priorB: N(cell(grid, j, col + 2)),
-        actual: N(cell(grid, j, col + 3)),
-        forecast: N(cell(grid, j, col + 4)),
-      });
-      continue;
-    }
-    const t = label.toLowerCase();
-    if (t.includes('forecast')) diffVsForecast = N(cell(grid, j, col + 3));
-    else if (t.includes('coc')) diffCoC = N(cell(grid, j, col + 3));
-  }
-
-  if (!rows.some(x => x.channel === 'Total')) return null;
-  return { key: block.key, label: block.label, rows, diffVsForecast, diffCoC };
-}
-
 function cohortFromTitle(title: string): string {
   const m = title.match(/(Fall|Spring|Winter|Summer)\s*(20\d\d)/i);
   return m ? `${m[1]} ${m[2]}` : 'Current cohort';
@@ -205,66 +91,565 @@ function cohortFromTitle(title: string): string {
 
 export async function getPaidAggregate(
   partner: PartnerKey = 'wharton',
+  /** Wharton only: 'day' = through the last keyed day (default), 'week' =
+   *  through the last completed week. CBS is already day-aligned. */
+  basis: PaidBasis = 'day',
 ): Promise<AggregateResult> {
   if (!process.env.GOOGLE_SERVICE_ACCOUNT_KEY) {
     return { ok: false, needsAccess: false, error: 'GOOGLE_SERVICE_ACCOUNT_KEY is not set' };
   }
-  if (partner === 'cbs') return getCbsPaidAggregate();
+  return partner === 'cbs' ? getCbsPaidAggregate() : getWhartonPaidAggregate(basis);
+}
+
+const METRIC_LABELS: Record<MetricKey, string> = {
+  leads: 'Leads', spend: 'Spend', enrollments: 'Enrollments',
+  cpl: 'CPL', cpe: 'CPE', cvr: 'CVR (L2E)',
+};
+
+// ─── Wharton — summed from the cohort docs' weekly program rows ──────────────
+//
+// Current cohort: the doc the registry maps the open Wharton cohort to
+// (getActiveCohortSheet), at the newest version of its "Paid WoW Performance &
+// Goals" tab. Priors: the same season a year earlier (Winter 2026 beside
+// Winter 2027 — its weeks cross the holidays the way this cohort's will) and
+// the immediately prior cohort (Fall 2026), oldest first, so the immediately
+// prior one drives the page's cohort-over-cohort delta. A prior's tab is the
+// funnel doc's "Paid Data_<cohort>" copy when one exists, else the Paid WoW tab
+// of that cohort's own doc from the registry — so Spring 2027 will find Winter
+// 2027 in its cohort doc with no code change.
+//
+// Every column — actual, forecast and both priors — is the sum of weeks 1..N,
+// N being the last week the CURRENT cohort has completed by the tab's own date
+// ranges. The tab's to-date block also counts the week in progress; putting
+// that part-week beside whole prior weeks is the mismatch that skewed the old
+// view's deltas, so the in-progress week is stated in a note instead.
+//
+// Verified 11/12/26 against the Winter 2027 doc: summed over every week, the
+// weekly rows reproduce the tab's to-date block exactly (Paid Total $114,240 /
+// 1,132 leads / 12 enrollments). reconcileWeekly() reruns that check per
+// platform × program on every read, for the current cohort and each prior.
+
+const RDI = /^rdi$/i;
+
+function metricOf(v: Vol | null, key: MetricKey, side: 'actual' | 'forecast'): number | null {
+  if (!v) return null;
+  const spend = side === 'actual' ? v.spend : v.spendF;
+  const leads = side === 'actual' ? v.leads : v.leadsF;
+  const enrolls = side === 'actual' ? v.enrolls : v.enrollsF;
+  switch (key) {
+    case 'leads':       return leads;
+    case 'spend':       return spend;
+    case 'enrollments': return enrolls;
+    case 'cpl':         return gated(ratio(spend, leads), leads);
+    case 'cpe':         return gated(ratio(spend, enrolls), enrolls);
+    case 'cvr':         return gated(ratio(enrolls, leads), leads);
+  }
+}
+
+/** Each platform's sum over `members`, weeks 1..`through`, plus their total.
+ *  A platform the tab lists none of those programs on stays null. */
+function volsFor(tab: WeeklyPaidTab, members: string[], through: number) {
+  const byChannel = new Map<ChannelName, Vol | null>();
+  let total: Vol | null = null;
+  for (const ch of WHARTON_PAID_CHANNELS) {
+    const v = sumWeeks(tab, ch, members, through);
+    byChannel.set(ch, v);
+    if (v) total = addVol(total ?? ZERO, v);
+  }
+  return { byChannel, total };
+}
+
+/** The same season one year before `w` — "Winter 2026" for Winter 2027. */
+function sameSeasonLastYear(w: CohortWindow): CohortWindow | null {
+  const m = w.termLabel.match(/^(\w+)\s+(\d{4})$/);
+  if (!m) return null;
+  const want = `${m[1]} ${Number(m[2]) - 1}`;
+  return COHORT_WINDOWS.find(x => x.family === w.family && x.termLabel === want) ?? null;
+}
+
+const money = (n: number) => `$${Math.round(n).toLocaleString()}`;
+const count = (n: number) => Math.round(n).toLocaleString();
+const dashed = (range: string) => range.replace(/\s*-\s*/, '–');
+
+export interface LoadedPrior { label: string; win: CohortWindow; tab: WeeklyPaidTab; source: string }
+
+/** Find, read, parse and verify each prior cohort's weekly tab. A prior that
+ *  can't be found, parsed, reconciled, or doesn't reach week `through` is left
+ *  out and described in `problems` — never shown on a basis we couldn't check. */
+export async function loadWhartonPriors(
+  sheets: ReturnType<typeof google.sheets>,
+  wins: CohortWindow[],
+  through: number,
+): Promise<{ loaded: LoadedPrior[]; problems: string[] }> {
+  let historyTabs: string[] = [];
+  let historyTitle = 'the Wharton funnel-analysis doc';
+  try {
+    const meta = await sheets.spreadsheets.get({
+      spreadsheetId: WHARTON_PAID_HISTORY_DOC_ID,
+      fields: 'properties.title,sheets.properties.title',
+    });
+    historyTitle = meta.data.properties?.title?.trim() || historyTitle;
+    historyTabs = (meta.data.sheets ?? [])
+      .map(s => s.properties?.title ?? '')
+      .filter(Boolean);
+  } catch {
+    // Unreadable history doc → each prior falls through to its own cohort doc.
+  }
+
+  const results = await Promise.all(wins.map(async (w): Promise<LoadedPrior | string> => {
+    const label = w.termLabel;
+    const copy = historyTabs.find(t =>
+      t.trim().toLowerCase().startsWith(`paid data_${label.toLowerCase()}`));
+    let docId: string;
+    let tab: string;
+    let source: string;
+    if (copy) {
+      docId = WHARTON_PAID_HISTORY_DOC_ID;
+      tab = copy;
+      source = `“${copy}” in ${historyTitle}`;
+    } else {
+      const own = COHORT_SHEETS[w.key]?.sheetId();
+      if (!own) return `${label}: no weekly paid tab found (no “Paid Data_${label}” tab and no cohort doc registered)`;
+      docId = own;
+      tab = await resolveVersionedTab(own, PAID_WOW_BASE_TAB);
+      source = `“${tab}” in the ${label} cohort doc`;
+    }
+    try {
+      const res = await sheets.spreadsheets.values.get({
+        spreadsheetId: docId,
+        range: `'${tab}'!A1:CZ220`,
+        valueRenderOption: 'UNFORMATTED_VALUE',
+      });
+      const parsed = parseWeeklyPaidTab((res.data.values ?? []) as unknown[][]);
+      if (typeof parsed === 'string') return `${label}: ${source} not recognised (${parsed})`;
+      const off = reconcileWeekly(parsed);
+      if (off.length > 0) {
+        return `${label} is withheld: summed over every week, ${source} no longer reproduces ` +
+          `its own to-date block (${off.slice(0, 3).join('; ')}${off.length > 3 ? '; …' : ''})`;
+      }
+      const lastWeek = Math.max(...parsed.ranges.keys());
+      if (lastWeek < through) return `${label} is withheld: ${source} records only ${lastWeek} weeks`;
+      return { label, win: w, tab: parsed, source };
+    } catch (err: unknown) {
+      return `${label}: ${source} could not be read (${(err as Error)?.message ?? String(err)})`;
+    }
+  }));
+
+  return {
+    loaded: results.filter((r): r is LoadedPrior => typeof r !== 'string'),
+    problems: results.filter((r): r is string => typeof r === 'string'),
+  };
+}
+
+type Vols = { byChannel: Map<ChannelName, Vol | null>; total: Vol | null };
+
+/** Combine per-platform volumes into a Vols, summing the non-null ones. */
+function volsOf(get: (ch: ChannelName) => Vol | null): Vols {
+  const byChannel = new Map<ChannelName, Vol | null>();
+  let total: Vol | null = null;
+  for (const ch of WHARTON_PAID_CHANNELS) {
+    const v = get(ch);
+    byChannel.set(ch, v);
+    if (v) total = addVol(total ?? ZERO, v);
+  }
+  return { byChannel, total };
+}
+
+function buildBlocks(
+  programs: string[],
+  now: (members: string[]) => Vols,
+  a: ((members: string[]) => Vols) | null,
+  b: ((members: string[]) => Vols) | null,
+): ProgramBlock[] {
+  const groups: { name: string; members: string[] }[] = [
+    { name: 'Overall', members: programs },
+    ...(programs.some(p => RDI.test(p))
+      ? [{ name: 'Overall (No RDI)', members: programs.filter(p => !RDI.test(p)) }]
+      : []),
+    ...programs.map(p => ({ name: p, members: [p] })),
+  ];
+  return groups.map(({ name, members }) => {
+    const n = now(members);
+    const pa = a ? a(members) : null;
+    const pb = b ? b(members) : null;
+    const metrics = {} as Record<MetricKey, MetricBlock | null>;
+    for (const key of METRIC_KEYS) {
+      const rows: MetricRow[] = WHARTON_PAID_CHANNELS.map(ch => ({
+        channel: ch,
+        priorA: metricOf(pa?.byChannel.get(ch) ?? null, key, 'actual'),
+        priorB: metricOf(pb?.byChannel.get(ch) ?? null, key, 'actual'),
+        actual: metricOf(n.byChannel.get(ch) ?? null, key, 'actual'),
+        forecast: metricOf(n.byChannel.get(ch) ?? null, key, 'forecast'),
+      }));
+      rows.push({
+        channel: 'Total',
+        priorA: metricOf(pa?.total ?? null, key, 'actual'),
+        priorB: metricOf(pb?.total ?? null, key, 'actual'),
+        actual: metricOf(n.total, key, 'actual'),
+        forecast: metricOf(n.total, key, 'forecast'),
+      });
+      // The cohort doc has no "% Diff" rows; the page derives attainment
+      // and the CoC delta from the columns themselves.
+      metrics[key] = { key, label: METRIC_LABELS[key], rows, diffVsForecast: null, diffCoC: null };
+    }
+    return { name, metrics };
+  });
+}
+
+const shortDate = (iso: string) => {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+};
+
+// ─── Wharton through the last keyed day ─────────────────────────────────────
+//
+// The same metric blocks, cut at a DAY rather than a week:
+//   • Current actual — the Paid WoW weekly rows for every week begun by the
+//     cut-off day (the week in progress as keyed so far): the tab's own to-date
+//     basis. The daily "<Term> Data" tab decides that day (its last keyed day,
+//     never today — a half-keyed today would read as behind) and must agree
+//     with the in-progress weekly row, or the page falls back to completed
+//     weeks. The daily tab isn't summed for the current cohort because it can
+//     miss cells the weekly rows have (11/20/26: RDI Bing spend blank, $154
+//     over weeks 4–5); those gaps are listed in a note instead.
+//   • Forecast — the weekly forecast for whole weeks ended by then, plus the
+//     week in progress pro-rated by days elapsed ÷ days in that week. Verified
+//     11/20/26: spend and leads reproduce the tab's own to-date forecast
+//     (program rows $152,665.86 / 2,278); its to-date enrollment forecast read
+//     18 against 16.3 pro-rated, so the tab computes that one differently.
+//   • Priors — cut at the same day N from open: whole weeks from the prior's
+//     weekly paid rows, the days after them from its daily tab in this doc.
+//     A prior whose daily tab misses its weekly rows by more than 1% on any
+//     platform is withheld. Winter 2026 and Fall 2026 matched exactly on
+//     11/20/26 (day 37).
+/** Notes both bases share: programs a shown prior never ran, the
+ *  program-attributed scope, any weekly reconciliation gap, ratio gating. */
+function programNotes(cur: WeeklyPaidTab, programs: string[], shown: LoadedPrior[]): string[] {
+  const notes: string[] = [];
+  for (const p of shown) {
+    const absent = programs.filter(prog =>
+      WHARTON_PAID_CHANNELS.every(ch => !p.tab.weekly.get(ch)?.has(prog)));
+    if (absent.length > 0) {
+      notes.push(
+        `${p.label} ran no ${absent.join(' / ')} program, so its column is blank there and its ` +
+        `Overall covers ${programs.length - absent.length} programs` +
+        (absent.every(x => RDI.test(x)) ? ' — “Overall (No RDI)” compares like-for-like.' : '.'),
+      );
+    }
+  }
+  let tabAll = 0;
+  let tabPrograms = 0;
+  cur.topTotals.forEach(t => { tabAll += t.spend ?? 0; });
+  cur.top.forEach(rows => rows.forEach(t => { tabPrograms += t.spend ?? 0; }));
+  notes.push(
+    `Program-attributed paid only: figures are the sum of the ${programs.join(', ')} rows, so ` +
+    'brand campaigns tagged to no program are excluded' +
+    (tabAll > tabPrograms
+      ? ` — to date the tab’s “Total (All)” spend is ${money(tabAll)} against ` +
+        `${money(tabPrograms)} across the program rows.`
+      : '.'),
+  );
+  const off = reconcileWeekly(cur);
+  if (off.length > 0) {
+    notes.push(
+      'Heads up: summed over every week, the weekly rows no longer reproduce the tab’s to-date ' +
+      `block for ${off.slice(0, 4).join('; ')}${off.length > 4 ? `; and ${off.length - 4} more` : ''}. ` +
+      'The figures here follow the weekly rows.',
+    );
+  }
+  notes.push(
+    'CPL, CPE and CVR are computed from the summed volumes and shown only where the ' +
+    'denominator exists, so a platform with no enrollments yet reads “—”, not $0.',
+  );
+  return notes;
+}
+
+interface DailyView {
+  blocks: ProgramBlock[];
+  through: string;
+  day: number;
+  priorLabels: [string, string];
+  hasPriors: boolean;
+  notes: string[];
+}
+
+async function buildWhartonDaily(
+  sheets: ReturnType<typeof google.sheets>,
+  docId: string,
+  titles: string[],
+  win: CohortWindow,
+  cur: WeeklyPaidTab,
+  priors: LoadedPrior[],
+): Promise<DailyView | string> {
+  const dailyTab = `${win.termLabel} Data`;
+  if (!titles.includes(dailyTab)) return `the cohort doc has no “${dailyTab}” tab`;
+
+  // One read for the current tab and every prior tab this doc carries.
+  const priorTabs = priors.map(p => `${p.label} Data`);
+  const ranges = [dailyTab, ...priorTabs.filter(t => titles.includes(t))];
+  const res = await sheets.spreadsheets.values.batchGet({
+    spreadsheetId: docId,
+    ranges: ranges.map(t => `'${t}'!A1:FZ260`),
+    valueRenderOption: 'UNFORMATTED_VALUE',
+  });
+  const gridOf = (t: string) => {
+    const i = ranges.indexOf(t);
+    return i < 0 ? null : ((res.data.valueRanges?.[i]?.values ?? []) as unknown[][]);
+  };
+
+  const curDaily = parseDailyPaidTab(gridOf(dailyTab)!, dailyTab, cur.programs);
+  if (typeof curDaily === 'string') return curDaily;
+  if (!curDaily.lastKeyed) return `“${dailyTab}” has no keyed days yet`;
+
+  const yesterday = isoAddDays(todayET(), -1);
+  const through = curDaily.lastKeyed < yesterday ? curDaily.lastKeyed : yesterday;
+  if (through < win.opens) return 'no day of this cohort has been keyed yet';
+  const day = dayCount(win.opens, through);
+  const dates = weekDates(cur.ranges, win.opens);
+
+  // Current cohort: the Paid WoW weekly rows for every week that has started —
+  // the in-progress week as keyed so far — which is exactly the tab's own
+  // to-date basis. The daily tab only says which day that is. If today is
+  // already partly keyed, today's daily figures come back off.
+  let inProgress: { wk: number; start: string; end: string } | null = null;
+  dates.forEach((d, wk) => { if (d.start <= through && through < d.end) inProgress = { wk, ...d }; });
+  const lastKeyed = curDaily.lastKeyed;
+  const trimFrom = isoAddDays(through, 1);
+  if (inProgress) {
+    // The daily tab and the in-progress weekly row must agree on how far the
+    // week is keyed, or "through <day>" would be a guess.
+    const ip = inProgress as { wk: number; start: string; end: string };
+    let dLeads = 0;
+    let wLeads = 0;
+    for (const ch of WHARTON_PAID_CHANNELS) {
+      dLeads += (sumDaily(curDaily, ch, cur.programs, ip.start, lastKeyed) ?? ZERO).leads;
+      cur.weekly.get(ch)?.forEach(weeks => { wLeads += weeks.get(ip.wk)?.leads ?? 0; });
+    }
+    if (Math.abs(dLeads - wLeads) > Math.max(2, wLeads * 0.02)) {
+      return `week ${ip.wk} so far reads ${wLeads} paid leads on the Paid WoW tab but ${dLeads} on ` +
+        `“${dailyTab}”, so the day it is keyed through can’t be confirmed`;
+    }
+  }
+  const cells = reconcileDaily(curDaily, cur, dates, WHARTON_PAID_CHANNELS, through);
+
+  const notes: string[] = [];
+  const okPriors: Array<{ label: string; weekly: WeeklyPaidTab; daily: DailyPaidTab; dates: Map<number, { start: string; end: string }>; from: string; to: string }> = [];
+  for (const p of priors) {
+    const t = `${p.label} Data`;
+    const grid = gridOf(t);
+    if (!grid) { notes.push(`${p.label}: no “${t}” tab in the ${win.termLabel} cohort doc`); continue; }
+    const pd = parseDailyPaidTab(grid, t, p.tab.programs);
+    if (typeof pd === 'string') { notes.push(`${p.label}: ${pd}`); continue; }
+    const to = isoAddDays(p.win.opens, day - 1);
+    if (!pd.lastKeyed || pd.lastKeyed < to) { notes.push(`${p.label}: “${t}” doesn’t reach day ${day}`); continue; }
+    const pDates = weekDates(p.tab.ranges, p.win.opens);
+    const gaps = materialGaps(pd, p.tab, pDates, WHARTON_PAID_CHANNELS, to);
+    if (gaps.length > 0) {
+      notes.push(`${p.label} is withheld: over its completed weeks, “${t}” doesn’t match ${p.source} ` +
+        `(${gaps.slice(0, 3).join('; ')}${gaps.length > 3 ? `; and ${gaps.length - 3} more` : ''})`);
+      continue;
+    }
+    okPriors.push({ label: p.label, weekly: p.tab, daily: pd, dates: pDates, from: p.win.opens, to });
+  }
+
+  const now = (members: string[]) => volsOf(ch => {
+    const wk = sumWeeksStarted(cur, dates, ch, members, through);
+    const fc = forecastThrough(cur, dates, ch, members, through);
+    if (!wk && !fc) return null;
+    let a = wk ?? ZERO;
+    if (lastKeyed > through) {
+      const t = sumDaily(curDaily, ch, members, trimFrom, lastKeyed) ?? ZERO;
+      a = { ...a, spend: a.spend - t.spend, leads: a.leads - t.leads, enrolls: a.enrolls - t.enrolls };
+    }
+    const f = fc ?? ZERO;
+    return { spend: a.spend, leads: a.leads, enrolls: a.enrolls, spendF: f.spendF, leadsF: f.leadsF, enrollsF: f.enrollsF };
+  });
+  const priorFn = (pr: (typeof okPriors)[number]) =>
+    (members: string[]) => volsOf(ch => sumWeeksThenDays(pr.weekly, pr.daily, pr.dates, ch, members, pr.from, pr.to));
+  const pa = okPriors.length > 1 ? okPriors[0] : null;
+  const pb = okPriors.length > 0 ? okPriors[okPriors.length - 1] : null;
+
+  const ipNote = inProgress
+    ? ` — week ${(inProgress as { wk: number }).wk} counted as keyed so far`
+    : '';
+  const outNotes: string[] = [
+    `Through ${shortDate(through)}, day ${day} of the cohort (open ${shortDate(win.opens)}). The current cohort is ` +
+    `the Paid WoW weekly rows for every week begun by then${ipNote}, the same basis as the tab’s own to-date ` +
+    `block. “${dailyTab}” sets the keyed-through day; today is never counted.`,
+    'Forecast = the weekly forecast for weeks already ended, plus the current week’s forecast × days elapsed ÷ ' +
+    'days in the week. Spend and leads reproduce the tab’s own to-date forecast; enrollments are pro-rated the ' +
+    'same way and can differ slightly from the tab’s own enrollment forecast, which it calculates differently.',
+  ];
+  if (okPriors.length > 0) {
+    outNotes.push(
+      `${okPriors.map(p => `${p.label} (${shortDate(p.from)}–${shortDate(p.to)})`).join(' and ')} ` +
+      `${okPriors.length > 1 ? 'are' : 'is'} cut at the same day ${day} from open: whole weeks from each cohort’s ` +
+      'weekly paid rows, the remaining days from its daily tab in this doc. Each daily tab matches its weekly ' +
+      'rows platform by platform over the weeks it replaces.',
+    );
+  }
+  if (cells.off.length > 0) {
+    outNotes.push(
+      `For Jon: “${dailyTab}” is short of the Paid WoW weekly rows in ${cells.off.length} of ${cells.checked} ` +
+      `platform × program weeks (${cells.off.join('; ')}). The figures above use the weekly rows, so they are unaffected.`,
+    );
+  }
+  if (notes.length > 0) outNotes.push(`Not shown for comparison: ${notes.join('; ')}.`);
+
+  return {
+    blocks: buildBlocks(cur.programs, now, pa ? priorFn(pa) : null, pb ? priorFn(pb) : null),
+    through,
+    day,
+    priorLabels: [pa?.label ?? '', pb?.label ?? ''],
+    hasPriors: okPriors.length > 0,
+    notes: outNotes,
+  };
+}
+
+async function getWhartonPaidAggregate(basis: PaidBasis): Promise<AggregateResult> {
+  const active = getActiveCohortSheet('wharton');
+  if (!active) {
+    return {
+      ok: false,
+      needsAccess: false,
+      error: 'No cohort performance doc is registered for the Wharton cohort open now ' +
+        '(src/lib/cohortSheets.ts).',
+    };
+  }
+  const { sheetId: docId, win } = active;
   try {
     const sheets = google.sheets({ version: 'v4', auth: getAuth() });
-    const [meta, values] = await Promise.all([
-      sheets.spreadsheets.get({ spreadsheetId: PAID_AGGREGATE_SHEET_ID, fields: 'properties.title' }),
-      sheets.spreadsheets.values.get({
-        spreadsheetId: PAID_AGGREGATE_SHEET_ID,
-        range: `'${TAB}'!A1:BZ120`,
-        valueRenderOption: 'UNFORMATTED_VALUE',
-      }),
+    // The metadata call is what surfaces a 403/404 as needsAccess.
+    const [meta, tab] = await Promise.all([
+      sheets.spreadsheets.get({ spreadsheetId: docId, fields: 'properties.title,sheets.properties.title' }),
+      resolveVersionedTab(docId, PAID_WOW_BASE_TAB),
     ]);
-
-    const grid = (values.data.values ?? []) as Grid;
-    if (!grid.length) return { ok: false, needsAccess: false, error: `"${TAB}" tab is empty` };
-
-    const programCols = findPrograms(grid);
-    const blocks = findMetricBlocks(grid);
-    if (!programCols.length || !blocks.length) {
-      return { ok: false, needsAccess: false, error: `"${TAB}" tab layout not recognised` };
-    }
-
-    const programs: ProgramBlock[] = programCols.map(({ name, col }) => {
-      const metrics = {} as Record<MetricKey, MetricBlock | null>;
-      for (const k of METRIC_KEYS) metrics[k] = null;
-      for (const b of blocks) metrics[b.key] = parseBlock(grid, col, b);
-      return { name, metrics };
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: docId,
+      range: `'${tab}'!A1:CZ220`,
+      valueRenderOption: 'UNFORMATTED_VALUE',
     });
-
-    // Prior-cohort labels sit on the "Paid Channel" header row of any block.
-    const hdrRow = blocks[0].row + 1;
-    const priorLabels: [string, string] = [
-      S(cell(grid, hdrRow, 1)) || 'Prior cohort',
-      S(cell(grid, hdrRow, 2)) || 'Prior cohort',
-    ];
-
-    // Week lives beside the "Week" label in row 1.
-    let week: number | null = null;
-    for (let r = 0; r < Math.min(grid.length, 5); r++) {
-      if (S(cell(grid, r, 0)).toLowerCase() === 'week') { week = N(cell(grid, r, 1)); break; }
+    const cur = parseWeeklyPaidTab((res.data.values ?? []) as unknown[][]);
+    if (typeof cur === 'string') {
+      return { ok: false, needsAccess: false, error: `“${tab}” layout not recognised: ${cur}` };
     }
 
-    const docTitle = meta.data.properties?.title ?? 'Funnel Analysis';
+    const { complete, inProgress } = weekStatus(cur.ranges, win.opens, nowET());
+    // In a cohort's first days no week has closed: show week 1 to date, alone.
+    const through = complete >= 1 ? complete : (inProgress?.week ?? 1);
+    const programs = cur.programs;
+    const notes: string[] = [];
+
+    // ── Priors, oldest first ──
+    const priorWins = [sameSeasonLastYear(win), getCohortBefore(win)]
+      .filter((w): w is CohortWindow => w !== null)
+      .filter((w, i, all) => all.findIndex(x => x.key === w.key) === i)
+      .sort((a, b) => a.opens.localeCompare(b.opens));
+    let priors: LoadedPrior[] = [];
+    if ((complete >= 1 || basis === 'day') && priorWins.length > 0) {
+      const { loaded, problems } = await loadWhartonPriors(sheets, priorWins, through);
+      priors = loaded;
+      if (problems.length > 0) notes.push(`Not shown for comparison: ${problems.join('; ')}.`);
+    }
+    // Week basis: no prior comparison until a week of this cohort has closed.
+    const weekPriors = complete >= 1 ? priors : [];
+    const priorA = weekPriors.length > 1 ? weekPriors[0] : null;
+    const priorB = weekPriors.length > 0 ? weekPriors[weekPriors.length - 1] : null;
+
+    // ── Program blocks ──
+    const blocks: ProgramBlock[] = buildBlocks(
+      programs,
+      m => volsFor(cur, m, through),
+      priorA ? m => volsFor(priorA.tab, m, through) : null,
+      priorB ? m => volsFor(priorB.tab, m, through) : null,
+    );
+
+    // ── Through the last keyed day (default view) ──
+    const docTitle = meta.data.properties?.title?.trim() ?? `${win.termLabel} Cohort Performance Doc`;
+    let fallback: string | null = null;
+    if (basis === 'day') {
+      const titles = (meta.data.sheets ?? []).map(x => x.properties?.title ?? '');
+      const daily = await buildWhartonDaily(sheets, docId, titles, win, cur, priors);
+      if (typeof daily !== 'string') {
+        return {
+          ok: true,
+          data: {
+            partner: 'wharton',
+            cohortLabel: win.termLabel,
+            week: null,
+            weekRange: null,
+            basis: 'day',
+            throughDate: daily.through,
+            cohortDay: daily.day,
+            basisFallback: null,
+            priorLabels: daily.priorLabels,
+            hasPriors: daily.hasPriors,
+            programs: daily.blocks,
+            notes: [...daily.notes, ...programNotes(cur, programs, priors.filter(p => daily.priorLabels.includes(p.label)))],
+            docTitle,
+            sheetId: docId,
+            tab: `${win.termLabel} Data`,
+            fetchedAt: new Date().toISOString(),
+          },
+        };
+      }
+      fallback = `Through-yesterday view unavailable: ${daily}. Showing completed weeks instead.`;
+    }
+
+    // ── Notes: the basis, stated with this read's own numbers ──
+    const range = cur.ranges.get(through);
+    notes.unshift(
+      complete >= 1
+        ? `Every column is summed from the weekly program rows of “${tab}” in the ` +
+          `${win.termLabel} cohort doc: weeks 1–${through} of each cohort` +
+          `${range ? ` (this cohort’s week ${through} is ${dashed(range)})` : ''}, the last week ` +
+          'this cohort has completed. Actual, forecast and each prior cohort cover the same ' +
+          'weeks, so every comparison is like-for-like.'
+        : `No week of this cohort has closed yet, so these are week 1 to date from “${tab}”, ` +
+          'against the whole week’s forecast. Prior cohorts appear once week 1 closes.',
+    );
+    if (complete >= 1 && inProgress) {
+      const upTo = volsFor(cur, programs, inProgress.week).total ?? ZERO;
+      const before = volsFor(cur, programs, inProgress.week - 1).total ?? ZERO;
+      notes.push(
+        `Week ${inProgress.week} (${dashed(inProgress.range)}) is in progress and is left out ` +
+        `until it closes — so far ${money(upTo.spend - before.spend)} spend, ` +
+        `${count(upTo.leads - before.leads)} leads and ${count(upTo.enrolls - before.enrolls)} ` +
+        'enrollments across the programs. The to-date figures at the top of the tab include it.',
+      );
+    }
+    if (weekPriors.length > 0) {
+      const names = weekPriors.map(p => p.label);
+      const same = sameSeasonLastYear(win)?.termLabel;
+      notes.push(
+        `${names.join(' and ')} ${names.length > 1 ? 'are' : 'is'} summed the same way through ` +
+        `week ${through}, from ${weekPriors.map(p => p.source).join(' and ')}. ` +
+        (same && names.includes(same)
+          ? `${same} is the same season a year earlier (its weeks run through the same holidays); `
+          : '') +
+        `${priorB!.label} is the immediately prior cohort, so “vs ${priorB!.label}” compares against it.`,
+      );
+    }
+    notes.push(...programNotes(cur, programs, weekPriors));
 
     return {
       ok: true,
       data: {
         partner: 'wharton',
-        cohortLabel: cohortFromTitle(docTitle),
-        week,
-        priorLabels,
-        hasPriors: true,
-        programs,
-        notes: [],
+        cohortLabel: win.termLabel,
+        week: through,
+        weekRange: range ? dashed(range) : null,
+        basis: 'week',
+        throughDate: null,
+        cohortDay: null,
+        basisFallback: fallback,
+        priorLabels: [priorA?.label ?? '', priorB?.label ?? ''],
+        hasPriors: weekPriors.length > 0,
+        programs: blocks,
+        notes,
         docTitle,
-        sheetId: PAID_AGGREGATE_SHEET_ID,
-        tab: TAB,
+        sheetId: docId,
+        tab,
         fetchedAt: new Date().toISOString(),
       },
     };
@@ -275,6 +660,7 @@ export async function getPaidAggregate(
     return { ok: false, needsAccess, error: e?.message ?? String(err) };
   }
 }
+
 
 // ─── CBS AI — assembled, not read from an aggregate tab ───────────────────────
 //
@@ -361,11 +747,6 @@ function pairFor(row: PaidRow, key: MetricKey): { actual: number | null; forecas
     };
   }
 }
-
-const CBS_METRIC_LABELS: Record<MetricKey, string> = {
-  leads: 'Leads', spend: 'Spend', enrollments: 'Enrollments',
-  cpl: 'CPL', cpe: 'CPE', cvr: 'CVR (L2E)',
-};
 
 /** Sum a volume across the platform blocks, for the reconciliation check.
  *  Returns null when no block reports the field at all. */
@@ -475,7 +856,7 @@ async function getCbsPaidAggregate(): Promise<AggregateResult> {
       }
       metrics[key] = {
         key,
-        label: CBS_METRIC_LABELS[key],
+        label: METRIC_LABELS[key],
         rows,
         // The doc states no "% Diff" rows for this tab; the page derives
         // attainment from the actual/forecast columns instead.

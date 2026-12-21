@@ -36,6 +36,8 @@ Two external data sources power the app:
 
 - **Wharton budget workbook** (`src/lib/performance/budgetPlan.ts`) — the marketing team's per-cohort "Paid Marketing Channels Budget Plan" (Winter 2027: `13Ze0z8c_2-lA5xFRoVSiH6kDDD7ycyrX_zsRk78qngI`, owner kta@), registered by cohort key in `BUDGET_PLAN_DOCS` with `WINTER27_BUDGET_PLAN_DOC_ID` as the override. It is a budget **plan**, not the funnel doc `/paid-aggregate` reads, and only `/budget-pacing` (`/api/performance/budget-pacing`) reads it — **internal only; nothing from it may reach `src/lib/whartonPartner.ts` or `/wharton`.** The reader takes the highest-numbered "Budget Pacing (Wharton V<n>)" and "Summary Dashboard (Wharton V<n>)" tabs (V1/V2 are hidden); the unversioned "Budget Pacing (Wharton) - Budgeting 17 Weeks" and "… - Budgting " tabs are working drafts that do not reconcile to the Executive Budget Summary ($972,854 and a different channel split on 2026-10-29) and are never read. Everything is located by label ("Weekly Spend"/"Daily Spend" anchors, "<Channel> Ads" block titles, "Program" headers, "TOTAL" rows); daily cells read "OFF" for a campaign not yet live, which is a planned $0. Every block is checked against its own TOTAL row, the four channel blocks against the All Paid row week by week, and the pacing totals against the summary's channel mix and "Total Budget" cell; a block that fails is withheld with a note rather than shown. The join to actuals: planned spend through yesterday (whole weeks ended + the current week's daily plan × elapsed days) vs the active cohort doc's Paid WoW cohort-to-date "Total (All)" rows via `readPaidWoW(…, { unformatted: true })`. Alignment is **week-from-open as both sheets key it** — week 1 is the partial opening week (10/14-10/19 for Winter 2027), then Monday–Sunday — and the plan's own date ranges decide the current week, because the calendar's `getCohortWeek()` counts 7-day blocks from the open date and lags the sheet by a day on Mondays. The Executive Summary's "Fall 2026 Actual" column is a full-cohort final, shown as the reference the plan was set against, never as a pace benchmark. The doc's raw "Ad Spend" tab (Date | Google | Bing | Facebook, daily) is summed to the same date purely as a cross-check: on 2026-10-29 Paid WoW V2 reported $0 to date while Ad Spend carried $6,197 of Google spend, so the page flags the disagreement rather than silently showing a $0 actual — and never substitutes the Ad Spend figure for the Paid WoW one.
 
+- **Channel Performance tracker** (`16Me7guESIVYQsIUsVk2y9bWYYtMu9RbBm8X-dWtpZFk`, `COHORT_TRACKER_DOC_ID`) — the closed-cohort record. `/history` (`src/lib/history/reader.ts`) reads it live: enrollments, B2B and leads from the "Summary" tab (columns found by term header; the CBS header sits over the middle of its run, so a school owns the run its header falls inside), spend/channels/programs from each "<School> <Term> Cohort" tab (older Wharton tabs drop the prefix). Those tabs are V1 through Spring 2026 (channel in column A, "Grand Total" + an excl.-B2B row under several spellings) and V2 from Fall 2026 (tier/channel/sub-channel, "Total (No B2B)"/"Total All"); block titles carry stale terms, so only the program word is trusted. Every ratio is recomputed from counts on one basis (bot-adjusted leads, paid = ads + sponsored, AOV $4,500 → $4,660 from C2'25), and each Summary-tab cell that doesn't reproduce is listed on the page with its cause rather than silently overridden. Program spend excludes brand search; the gap is shown as "Brand / unattributed".
+
 A third static data source lives in `src/data/historicalNPS.json` — pre-Airtable NPS scores that are merged into live data in the `/api/certificates` and homepage stats.
 
 ### Auth
@@ -89,8 +91,8 @@ outside the internal Google gate, and it is deliberately narrow:
 - **Goals and closed-cohort finals** (decided Nov 10 2026). Every closed
   cohort's final on the page — the prior cohort the goal is flat to, and each
   row of the comparison table — is the tracker Summary's reconciled "Total
-  Enrollments" (B2B included; Fall 2026 957, Spring 2026 1,002, Winter 2026
-  1,022), falling back to the AN Summary day-0 value only for a term the
+  Enrollments" (B2B included; Fall 2026 957 on Nov 10, restated to 951 by
+  Dec 2; Spring 2026 1,002, Winter 2026 1,022), falling back to the AN Summary day-0 value only for a term the
   tracker has no column for. The prior-cohort *curves* stay the AN Summary's
   (individual enrollments only, so Fall 2026's ends at 953) and are footnoted,
   never rescaled. `readTrackerCohortFinals()` reads only the unbroken run of
@@ -101,7 +103,10 @@ outside the internal Google gate, and it is deliberately narrow:
   with per-program goals flat to each program's Fall 2026 "Total All" row on
   the tracker's "Wharton Fall 2026 Cohort" tab (PE 235, RE 294, FP&A 264,
   AVI 80, RDI 84). A split is shown only if it covers exactly the doc's
-  programs and sums to the cohort goal. The Winter 2027 doc's own goal (1,000)
+  programs and sums to the cohort goal. Those numbers predate the tracker's
+  Dec 2 restatement (951: PE 234, RE 288, FP&A 263, AVI 80, RDI 86), so the page
+  reads "957 · in line with Fall 2026 (951)" until someone re-pins them — a
+  product call, not a code fix. The Winter 2027 doc's own goal (1,000)
   is internal and never used here. Next rotation: add a `w-spring-27` entry
   the same way, or the goal falls back to the prior final read live.
 - **Middleware** runs the partner branch before NextAuth. The partner cookie is
@@ -129,6 +134,24 @@ outside the internal Google gate, and it is deliberately narrow:
   are withheld — the Winter 2027 doc's "Fall 2026 Data" tab ends at 686 against
   Fall 2026's 953, a narrower enrollment basis that would have drawn every program
   ~28% under where it really closed.
+- **Per-program forecast** (Dec 8 2026 ask from the Wharton call): each program's
+  forecast is its share of the page's cohort goal — split by the PRIOR cohort's
+  program mix, pinned in `PRIOR_PROGRAM_FINALS` (Winter 2027 ← Fall 2026 tracker
+  incl. B2B: PE 234 / RE 288 / FP&A 263 / AVI 80 / RDI 86) — paced along the
+  prior cohort's cohort-level AN Summary curve. The program forecasts therefore
+  sum to the goal and to the cohort pace line. It is NOT the cohort doc's internal
+  "Forecast Enrollments" column. Programs use the cohort-wide curve because the
+  Fall 2026 Data tab's per-program curves are on a broken basis (PE 964). The
+  running total's program view draws the forecast in place of the withheld
+  same-program prior curve; the by-program table shows forecast to date and at
+  close. When the cohort has per-program goals in `PARTNER_GOALS`, each forecast
+  lands on its program's goal instead and `PRIOR_PROGRAM_FINALS` is not used —
+  the table then heads that one column "Goal" rather than showing a goal and a
+  different "forecast at close" for the same program. The curve is scaled by
+  `prior.curveFinal` (where the AN Summary curve ends), never `prior.final`
+  (the tracker's reconciled total), or forecasts land off their own close. A new
+  cohort needs a `PARTNER_GOALS` split or a `PRIOR_PROGRAM_FINALS` entry, or no
+  program forecast is shown.
 - **Cross-cohort program history** (the Programs' Performance stack) is the one
   figure NOT from the cohort doc: `readProgramMixByCohort()` reads the tracker's
   "Program ROAS Analysis" tab, enrollment block only. Two traps live there — it
@@ -151,6 +174,7 @@ Each dashboard section has a page under `src/app/` and a corresponding API route
 | `/surveys` | `/api/surveys` | Airtable survey meta table |
 | `/insights` | `/api/learner-intelligence` | Airtable NPS (cert programs only) |
 | `/explore` | `/api/explore` | Airtable schema introspection |
+| `/history` | `/api/history` | Channel Performance tracker — Summary + per-cohort tabs (internal) |
 | `/budget-pacing` | `/api/performance/budget-pacing` | Wharton budget workbook + cohort doc Paid WoW (internal) |
 | `/wharton` | `/api/wharton/enrollments` | Wharton cohort doc (external, password-gated) |
 
